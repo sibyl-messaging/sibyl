@@ -52,6 +52,8 @@ import type {
 } from "./stampRepository.js";
 
 const HELPER_SETUP_TTL_MS = 30 * 60 * 1000;
+const REVEAL_REFUSED =
+  "A check can be revealed only once, after both helpers join and the HPKE encapsulation is published";
 
 export interface CreateStampBundleInput extends CreateStampBundleRequest {
   initiatorUserId: string;
@@ -370,7 +372,7 @@ export class StampService {
       this.now()
     );
     if (!commitment) {
-      throw new HttpError(404, "Active helper session not found");
+      return this.revealWithoutCommitment(tokenHash);
     }
     if (
       !verifyCheckCommitment(
@@ -395,12 +397,28 @@ export class StampService {
       this.now()
     );
     if (!helper) {
-      throw new HttpError(
-        409,
-        "A check can be revealed only once, after both helpers join and the HPKE encapsulation is published"
-      );
+      throw new HttpError(409, REVEAL_REFUSED);
     }
     return stampHelperStatusSchema.parse(helper);
+  }
+
+  /**
+   * The relay deletes a helper's commitment once its pair is confirmed or its
+   * stamp is stopped, so a nonce can no longer be checked. A late repeat of a
+   * reveal from a confirmed helper changes nothing and gets the current
+   * status, as it did before the deletion.
+   */
+  private async revealWithoutCommitment(
+    tokenHash: string
+  ): Promise<StampHelperStatus> {
+    const helper = await this.repository.getHelperStatus(tokenHash, this.now());
+    if (!helper) {
+      throw new HttpError(404, "Active helper session not found");
+    }
+    if (helper.state === "confirmed" && helper.ownCheckNonceRevealed) {
+      return stampHelperStatusSchema.parse(helper);
+    }
+    throw new HttpError(409, REVEAL_REFUSED);
   }
 
   /** Stops the whole stamp, for example when the two check codes differ. */
