@@ -157,14 +157,14 @@ function renderAbout(): void {
         <h2 id="phones-title">Why borrow several separate phones?</h2>
         <p>Alice and Bob do not share phones and do not need to meet. Alice borrows one phone near her. Bob separately borrows another phone near him. The app pairs those two phones so they create the same random paper part at both ends.</p>
         <p>They repeat this with at least two separate phone pairs. Each borrowed phone knows only one part. The main phones and server never receive any of the parts.</p>
-        <p>So spyware that only watches a main phone sees nothing it can read. To read the message, an attacker would also need every paper part from one side, or control of every borrowed phone used on that side.</p>
+        <p>So spyware that only watches a main phone sees nothing it can read. To read the message, an attacker would also need every paper part, or control of at least one of the two borrowed phones behind every part.</p>
       </section>
 
       <section class="explain-section" aria-labelledby="check-title">
         <h2 id="check-title">How Sibyl catches a swapped phone</h2>
         <p>A hacked main phone, or a dishonest server, could try to link your borrowed phone to an attacker’s phone instead of your friend’s. The attacker would then get the same numbers you copy.</p>
         <p>So before any numbers appear, each borrowed phone shows a six-digit check code. You and your friend read your codes to each other on a call from a phone that is not your main phone. If anyone swapped a phone, the codes do not match and the whole stamp stops.</p>
-        <p>An attacker gets one guess per part. With two parts, the chance of getting past both codes is about one in a trillion.</p>
+        <p>An attacker gets one guess per part. With two parts, the chance of getting past both codes is about one in a trillion. If the codes differ again and again, that is an attack, not bad luck: stop making stamps.</p>
       </section>
 
       <section class="explain-section" aria-labelledby="reuse-title">
@@ -178,7 +178,7 @@ function renderAbout(): void {
         <p><strong>The check code only protects you if you compare every code, on a call that does not go through either main phone.</strong> It cannot catch a borrowed phone that is itself hacked. That is why each part uses a different borrowed phone.</p>
         <p>The borrowed-phone page has its own address, ${escapeHtml(HELPER_HOST)}, and anyone can check that it matches the published source. A public check runs every hour, but it would not catch a page swapped for just one person.</p>
         <p>A hacked main phone can also use its camera and microphone. Keep it out of sight whenever stamp numbers or the real message are visible.</p>
-        <p>If someone watches the paper, gets every paper part from one side, controls every borrowed phone used on that side, or you skip a check code or type the real message into a phone, the message is no longer protected.</p>
+        <p>If someone watches the paper, gets every paper part, controls a borrowed phone behind every part, or you skip a check code or type the real message into a phone, the message is no longer protected.</p>
         <p class="prototype-note">Sibyl is an experimental prototype. It has not been independently security-audited.</p>
       </section>
 

@@ -6,7 +6,7 @@ Status: working threat model for an experimental prototype that has not been ind
 
 Protect the readable content of one short message even when an attacker fully controls both main phones and the relay, as long as:
 
-- at least one borrowed phone per part was honest;
+- for at least one part, both of its borrowed phones were honest;
 - the people compared every part's check code on a call that did not go through a main phone;
 - the paper stayed private.
 
@@ -38,14 +38,14 @@ Confidentiality depends on all of the following:
 1. Alice and Bob never type, photograph, say aloud near a phone, or display the readable message or stamp numbers on a networked device.
 2. The paper stays private from cameras, bystanders, coercion and theft, and used stamps are crossed out.
 3. Each complete stamp is used for exactly one message.
-4. For every part, at least one of its two borrowed phones is honest: it runs the published page, keeps no copy of its secrets, and was not watched while numbers were on screen.
+4. For at least one part, both of its borrowed phones are honest: each runs the published page, keeps no copy of its secrets, and was not watched while numbers were on screen. Both phones of a pair know that part's numbers, so one dishonest phone gives the part away.
 5. **The people compare every part's check code**, by voice, before copying numbers, and stop on any mismatch.
 6. **The call used to compare codes does not go through either main phone.** A hacked main phone that carries the call could replay or alter what each person hears.
 7. **The host of the borrowed-phone page serves the attested page to everyone.** A public monitor checks this hourly, but cannot see a page served only to one chosen person.
 8. People open the borrowed-phone page only at the printed address, by typing it.
 9. X-Wing, HPKE, SHA-256, HKDF and Ed25519 behave as specified, the libraries implement them correctly, and the browser's random numbers are sound. X-Wing is still an IETF Internet-Draft, not a final standard.
 
-More parts mean more borrowed phones an attacker must control on one side. They do not repair skipped check codes, compromised paper, or stamp reuse.
+More parts mean more borrowed phones an attacker must control: one in every pair. They do not repair skipped check codes, compromised paper, or stamp reuse.
 
 ## Attacker cases
 
@@ -64,7 +64,9 @@ Protocol v3 catches this with a check code:
 - It reveals its nonce only after it holds its peer's commitment and the key exchange is fixed.
 - The six-digit check code is derived from both keys, both nonces, the encapsulation and a separate HPKE export.
 
-An attacker in the middle runs two separate key exchanges, so the two people's codes match only if the attacker guessed right before seeing either nonce. That is one try in 10^6 per part, so two parts give one in 10^12. Any mismatch stops the whole stamp, not just the part, so a failed guess does not buy a retry.
+An attacker in the middle runs two separate key exchanges, so the two people's codes match only if the attacker guessed right before seeing either nonce. That is one try in 10^6 per part, so swapping both parts of a two-part stamp succeeds about once in 10^12 tries. (If one part already leaks through a dishonest borrowed phone, the attacker needs to swap only the other parts.) Any mismatch stops the whole stamp, not just the part, so a failed guess does not buy a retry within that stamp.
+
+The stop relies on people as well as software. A dishonest relay can ignore the stop and keep other parts going, so people must stop when any code differs. And every new setup gives an attacker a fresh guess, so codes that differ again and again are a sign of an attack, not bad luck: stop making stamps, and talk to your friend in person or by landline.
 
 The check code only works under assumptions 5 and 6 above. If people skip it, or compare it over a call that a hacked main phone carries, a swap is not caught.
 
@@ -80,7 +82,7 @@ Someone could record the key exchanges today and break them later with a quantum
 
 ### Borrowed phone, hacked
 
-One borrowed phone handles one part, and each part uses a different pair of borrowed phones. A hacked borrowed phone learns its own part. It cannot be caught by the check code, because it runs the honest protocol and simply leaks. An attacker needs every part from one side, so with two parts they need two hacked borrowed phones on the same side.
+One borrowed phone handles one part, and each part uses a different pair of borrowed phones. A hacked borrowed phone learns its own part. It cannot be caught by the check code, because it runs the honest protocol and simply leaks. Both phones of a pair know the same numbers, so an attacker needs one hacked borrowed phone in every pair, on either side: with two parts, two hacked borrowed phones.
 
 The borrowed-phone page:
 - shows numbers only after the codes match;
