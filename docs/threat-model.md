@@ -53,7 +53,7 @@ A compromised main phone is also usually within reach during setup and paper wor
 
 ### Curious or compromised relay
 
-The relay should not receive stamp values or plaintext. It can observe metadata, delay or block setup, refuse delivery, replay public state, and attempt key substitution. Base-mode HPKE alone does not authenticate the helper-to-helper transcript against a malicious relay. Mutual transcript authentication or an independently verified key-transparency mechanism remains a production blocker.
+The relay should not receive stamp values or plaintext. It can observe metadata, delay or block setup, refuse delivery, replay public state, and attempt key substitution. Main phones pin each friend's signing keys the first time they see them and refuse any message whose signature, sender, recipient, or stamp does not match. This is trust on first use: a relay that swaps keys before that first contact is not detected, and a later change stops the test with a warning instead of being trusted. Base-mode HPKE alone does not authenticate the helper-to-helper transcript against a malicious relay. Mutual transcript authentication or an independently verified key-transparency mechanism remains a production blocker.
 
 ### Compromised borrowed phone
 
@@ -73,7 +73,7 @@ Sibyl does not currently promise:
 
 - anonymity or concealment of who communicated;
 - concealment of message timing (length is hidden only by the web client's padding);
-- message integrity: the A-Z shift cipher is malleable, a hacked sending phone signs whatever it is given, and the web client does not yet verify signatures on received messages, so letters can be changed in transit;
+- message integrity against a hacked phone: the A-Z shift cipher is malleable and a hacked sending phone signs whatever it is given. The web client checks every received message against the friend's signing key it saw first, so the relay alone cannot change letters in transit;
 - availability when the relay blocks traffic;
 - deniability against signed-message records;
 - protection from physical observation or coercion;
@@ -86,7 +86,7 @@ Sibyl does not currently promise:
 
 - Mutually authenticated helper transcripts or an equivalent independent verification path.
 - Key transparency or another defense against relay key substitution.
-- Secure storage and recovery rules for main-device signing keys.
+- Recovery rules for main-device signing keys. The web client keeps its signing key as a non-extractable browser key in IndexedDB, so a copied storage file or a script injected into the page cannot carry the key away. It does not stop a fully hacked phone, which can still ask the browser to sign while the page is open.
 - Rate limits and abuse controls for public registration and claim endpoints.
 - Verification that helper secrets and displayed values are erased as intended across supported browsers.
 - A documented deployment and logging policy.

@@ -1,10 +1,18 @@
 # Sibyl paper-stamp web prototype
 
-This is the current Protocol v2 browser application. It contains the main-phone test flow, borrowed-phone helper flow, onboarding, security explanation, and printable paper wheels.
+This is the Protocol v3 browser application. It contains the main-phone test flow, borrowed-phone helper flow, onboarding, security explanation, and printable paper wheels.
 
 > **Experimental and unaudited:** do not use this prototype for real secrets or personal safety.
 
-A borrowed phone creates an ephemeral X25519 key locally, shows a public-only QR to the main phone, derives one 26-number paper share with its remote partner, and drops its in-memory secret references after the values are copied.
+A borrowed phone creates an ephemeral X-Wing key (X25519 plus ML-KEM-768) locally, shows a public-only QR to the main phone, and derives one 26-number paper share with its remote partner. Both borrowed phones commit to a random value before the exchange and show a six-digit check code that the two people compare by voice. The numbers appear only after the codes match.
+
+The main phone:
+
+- keeps its signing key as a non-extractable WebCrypto Ed25519 key in IndexedDB (`src/deviceKeys.ts`). Keys saved in localStorage by older versions move there on the next sign-in, and the old copy is deleted. Browsers without WebCrypto Ed25519 are refused.
+- pins the friend's signing keys on first contact and refuses any message whose signature, sender, recipient, or stamp does not match (`src/friendKeys.ts`). The letters of a refused message are never shown.
+- retries waits that lose the connection, with backoff and a reconnect banner (`src/repeat.ts`).
+
+This stops a copied storage file or a relay that turns malicious later. It adds little against a fully hacked main phone, which can still ask the browser to sign while the page is open.
 
 For local development, run the relay on port 8080, then:
 
@@ -12,6 +20,6 @@ For local development, run the relay on port 8080, then:
 npm run --workspace @sibyl/helper-web dev
 ```
 
-The Vite server proxies `/v2` to the local relay. In production, set `VITE_RELAY_URL` on this app and set the same app origin in the relay's `HELPER_WEB_ORIGIN`. Multiple allowed origins may be comma-separated.
+The Vite server proxies `/v1`, `/v2`, and `/health` to the local relay. In production, set `VITE_RELAY_URL` on this app and set the same app origin in the relay's `HELPER_WEB_ORIGIN`. Multiple allowed origins may be comma-separated.
 
-Read the repository [security policy](../../SECURITY.md), [Protocol v2 specification](../../docs/protocol-v2.md), and [threat model](../../docs/threat-model.md) before changing the security flow.
+Read the repository [security policy](../../SECURITY.md), [Protocol v2 specification](../../docs/protocol-v2.md) (superseded by v3; a v3 document is coming), and [threat model](../../docs/threat-model.md) before changing the security flow.

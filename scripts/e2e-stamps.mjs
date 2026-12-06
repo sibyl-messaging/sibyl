@@ -348,7 +348,13 @@ async function main() {
   const pending = await get("/v2/stamp-messages", bob.token);
   const received = pending.messages.find((item) => item.bundleId === bundleId);
   assert.ok(received, "Bob receives the message");
-  assert.ok(verifyStampCiphertextMessageSignature(received, alice.signing.publicKey));
+  // Bob checks the signature against the key the relay's directory gives for
+  // Alice, as the main-phone page does before it shows any letters.
+  const aliceEntry = await get(`/v1/users/lookup?username=${encodeURIComponent(alice.username)}`, bob.token);
+  const aliceDevice = aliceEntry.devices.find((device) => device.id === received.senderSigningKeyId);
+  assert.ok(aliceDevice, "the lookup lists the device that signed");
+  assert.equal(aliceDevice.signingPublicKey, bytesToBase64(alice.signing.publicKey));
+  assert.ok(verifyStampCiphertextMessageSignature(received, base64ToBytes(aliceDevice.signingPublicKey)));
   const decoded = decodeWithStampBundle(received.ciphertext, bobStamps);
   assert.ok(decoded.startsWith("MEETATNINEXX"), `Bob decodes the message (got ${decoded})`);
   await post("/v2/stamp-messages/ack", { messageId: received.messageId }, bob.token);

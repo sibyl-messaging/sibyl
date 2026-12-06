@@ -1,39 +1,64 @@
 import { randomBytes } from "@noble/hashes/utils.js";
 import {
   STAMP_PROTOCOL_VERSION,
+  encodeStampCiphertextMessageForSigning,
   formatPublicStampLabel,
-  stampBundleDescriptorSchema,
   generateX25519KeyPair,
   padStampCiphertext,
-  signStampCiphertextMessage,
   signedStampCiphertextMessageSchema,
+  stampBundleDescriptorSchema,
   stampBundleSetupSchema,
   stampHelperAttachmentClaimSchema,
   stampHelperAttachmentClaimStatusSchema,
   stampHelperQrPayloadSchema,
-  type StampBundleSetup,
+  unsignedStampCiphertextMessageSchema,
+  verifyStampCiphertextMessageSignature,
+  type SignedStampCiphertextMessage,
   type StampBundleDescriptor,
+  type StampBundleSetup,
   type StampHelperAttachmentClaim,
-  type StampHelperAttachmentClaimStatus,
-  type SignedStampCiphertextMessage
+  type StampHelperAttachmentClaimStatus
 } from "@sibyl/protocol";
 import QrScanner from "qr-scanner";
-import nacl from "tweetnacl";
 import { z } from "zod";
 
+import {
+  createDeviceKey,
+  deleteDeviceKey,
+  loadDeviceKey,
+  migrateLegacyKey,
+  type DeviceSigningKey
+} from "./deviceKeys.js";
+import {
+  checkIncomingMessage,
+  checkOutgoingStamp,
+  compareFriendKeys,
+  friendPinSchema,
+  userLookupSchema,
+  type FriendPin
+} from "./friendKeys.js";
+import { PollStoppedError, repeat } from "./repeat.js";
+
 const POLL_MS = 1_500;
+const MAX_POLL_DELAY_MS = 30_000;
 const STATE_KEY = "sibyl.paper-test.state.v1";
 const CREDENTIALS_PREFIX = "sibyl.paper-test.credentials.";
+const FRIEND_KEYS_PREFIX = "sibyl.paper-test.friend-keys.";
 
 type TestRole = "start" | "join";
 
+/** Public details only. The signing key itself lives in deviceKeys.ts. */
 interface BrowserCredentials {
   username: string;
   deviceId: string;
   signingPublicKey: string;
-  signingSecretKey: string;
   x25519PublicKey: string;
-  x25519PrivateKey: string;
+}
+
+/** Older versions also kept both private keys in localStorage. */
+interface SavedCredentials extends BrowserCredentials {
+  signingSecretKey?: string;
+  x25519PrivateKey?: string;
 }
 
 interface TestState {
@@ -50,6 +75,16 @@ interface TestState {
     stampLabel: string;
   };
 }
+
+type SetupStep =
+  | { kind: "message"; message: SignedStampCiphertextMessage }
+  | { kind: "setup"; setup: StampBundleSetup }
+  | { kind: "stopped"; descriptor: StampBundleDescriptor }
+  | { kind: "create" };
+
+type ClaimOutcome =
+  | { kind: "claim"; state: "completed" | "expired" }
+  | { kind: "stopped"; descriptor: StampBundleDescriptor };
 
 const authChallengeSchema = z.object({
   challengeId: z.string(),
@@ -102,6 +137,8 @@ const sentStampMessageSchema = z.object({
   status: z.literal("accepted")
 });
 
+const friendPinsSchema = z.record(z.string(), friendPinSchema);
+
 export function startMainPhone(app: HTMLDivElement, relayUrl: string): void {
   const flow = new MainPhoneFlow(app, relayUrl);
   void flow.start();
@@ -109,17 +146,34 @@ export function startMainPhone(app: HTMLDivElement, relayUrl: string): void {
 
 class MainPhoneFlow {
   private readonly relay: BrowserRelayClient;
+  private readonly banner: HTMLElement;
   private state: TestState | null = null;
   private accessToken: string | null = null;
+  private userId: string | null = null;
+  private deviceId: string | null = null;
+  private deviceKey: DeviceSigningKey | null = null;
+  private friend: FriendPin | null = null;
+  private pendingRegistration: {
+    credentials: BrowserCredentials;
+    key: DeviceSigningKey;
+  } | null = null;
   private scanner: QrScanner | null = null;
   private stopped = false;
+  private flowId = 0;
+  private waitingKey: string | null = null;
 
   constructor(
     private readonly app: HTMLDivElement,
     relayUrl: string
   ) {
     this.relay = new BrowserRelayClient(relayUrl);
-    window.addEventListener("pagehide", () => this.destroy(), { once: true });
+    this.banner = createConnectionBanner();
+    window.addEventListener("pagehide", () => this.destroy());
+    // A page restored from the back-forward cache has stopped waiting. Load
+    // it fresh so it picks up where the saved test left off.
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted) window.location.reload();
+    });
   }
 
   async start(): Promise<void> {
@@ -133,7 +187,7 @@ class MainPhoneFlow {
   }
 
   private renderRoleChoice(): void {
-    this.app.innerHTML = shell(`
+    this.show(`
       <section class="step role-step" aria-labelledby="main-title">
         <p class="eyebrow">Your main phone</p>
         <h1 id="main-title">Make matching stamps together.</h1>
@@ -148,7 +202,7 @@ class MainPhoneFlow {
   }
 
   private renderIdentity(role: TestRole): void {
-    this.app.innerHTML = shell(`
+    this.show(`
       <section class="step form-step" aria-labelledby="identity-title">
         <p class="eyebrow">${role === "start" ? "Start a test" : "Join a test"}</p>
         <h1 id="identity-title">Name both people.</h1>
@@ -209,7 +263,7 @@ class MainPhoneFlow {
   }
 
   private renderContinue(state: TestState): void {
-    this.app.innerHTML = shell(`
+    this.show(`
       <section class="step" aria-labelledby="continue-title">
         <p class="eyebrow">Unfinished test</p>
         <h1 id="continue-title">Continue as ${escapeHtml(state.username)}?</h1>
@@ -227,248 +281,431 @@ class MainPhoneFlow {
   }
 
   private async connect(): Promise<void> {
-    if (!this.state) return;
-    this.renderWaiting("Opening your test…", "Keep this page open.");
-    try {
-      this.accessToken = await this.authenticate(this.state.username);
-      if (this.state.conversationId) {
-        await this.waitForConversation(this.state.conversationId);
-        return;
-      }
-      if (this.state.role === "start") {
+    const state = this.state;
+    if (!state) return;
+    await this.run(async () => {
+      this.renderWaiting("Opening your test…", "Keep this page open.");
+      await this.poll(() => this.authenticate(state.username));
+      if (state.conversationId) {
+        await this.waitForConversation(state.conversationId);
+      } else if (state.role === "start") {
         await this.startConversation();
       } else {
         await this.waitForInvite();
       }
+    });
+  }
+
+  /**
+   * Runs one stretch of the flow. Waits that lose the connection retry on
+   * their own; any other error ends on a screen with a Try again button.
+   */
+  private async run(task: () => Promise<void>): Promise<void> {
+    this.flowId += 1;
+    this.hideBanner();
+    try {
+      await task();
     } catch (error) {
+      if (error instanceof PollStoppedError) return;
+      this.hideBanner();
       this.renderError(readError(error), () => void this.connect());
     }
   }
 
-  private async authenticate(username: string): Promise<string> {
-    let credentials = readJson<BrowserCredentials>(
-      `${CREDENTIALS_PREFIX}${username}`
-    );
-    if (!credentials) {
-      credentials = createCredentials(username);
-      const response = await this.relay.registerUser(credentials);
-      if (response.status === 409) {
+  private poll<T>(step: () => Promise<T | undefined>): Promise<T> {
+    const flowId = this.flowId;
+    return repeat(step, {
+      intervalMs: POLL_MS,
+      maxDelayMs: MAX_POLL_DELAY_MS,
+      isStopped: () => this.stopped || flowId !== this.flowId,
+      isRetryable,
+      retryAfterMs: (error) =>
+        error instanceof RelayError ? error.retryAfterMs : undefined,
+      onTrouble: () => this.showBanner(),
+      onRecovered: () => this.hideBanner()
+    });
+  }
+
+  private session(): { state: TestState; token: string } {
+    if (!this.state || !this.accessToken) {
+      throw new Error("This test is not open. Tap Try again.");
+    }
+    return { state: this.state, token: this.accessToken };
+  }
+
+  /** Signs in, first registering this phone if it is new. */
+  private async authenticate(username: string): Promise<true> {
+    const storageKey = `${CREDENTIALS_PREFIX}${username}`;
+    const saved = readJson<SavedCredentials>(storageKey);
+    if (saved) {
+      const key = await this.loadSavedKey(saved);
+      await this.signIn(saved, key);
+      return true;
+    }
+    // A new phone. The pending registration survives a retry, so a reply
+    // lost on the way back does not leave the name taken by this same phone.
+    if (this.pendingRegistration?.credentials.username !== username) {
+      const key = await createDeviceKey(username);
+      this.pendingRegistration = {
+        credentials: createCredentials(username, key),
+        key
+      };
+    }
+    const { credentials, key } = this.pendingRegistration;
+    const response = await this.relay.registerUser(credentials);
+    if (response.status === 409) {
+      try {
+        await this.signIn(credentials, key);
+      } catch (error) {
+        if (isRetryable(error)) throw error;
+        this.pendingRegistration = null;
+        await deleteDeviceKey(username).catch(() => undefined);
         throw new Error(
           `“${username}” is already used. Go back and choose a new test name.`
         );
       }
+    } else {
       if (!response.ok) throw await responseError(response);
-      saveJson(`${CREDENTIALS_PREFIX}${username}`, credentials);
+      await this.signIn(credentials, key);
     }
+    saveJson(storageKey, credentials);
+    this.pendingRegistration = null;
+    return true;
+  }
+
+  /**
+   * Finds this phone's key in the browser's key store. A key an older version
+   * kept in localStorage moves into the key store first, and the old copy is
+   * deleted.
+   */
+  private async loadSavedKey(saved: SavedCredentials): Promise<DeviceSigningKey> {
+    let key = await loadDeviceKey(saved.username);
+    if (
+      (!key || bytesToBase64(key.publicKey) !== saved.signingPublicKey) &&
+      saved.signingSecretKey
+    ) {
+      const secret = base64ToBytes(saved.signingSecretKey);
+      try {
+        key = await migrateLegacyKey(saved.username, secret);
+      } finally {
+        secret.fill(0);
+      }
+    }
+    if (!key || bytesToBase64(key.publicKey) !== saved.signingPublicKey) {
+      throw new Error(
+        `This phone no longer has the key for “${saved.username}”. Tap Start over and use a new test name.`
+      );
+    }
+    if (saved.signingSecretKey !== undefined || saved.x25519PrivateKey !== undefined) {
+      saveJson(`${CREDENTIALS_PREFIX}${saved.username}`, publicCredentials(saved));
+    }
+    return key;
+  }
+
+  private async signIn(
+    credentials: BrowserCredentials,
+    key: DeviceSigningKey
+  ): Promise<void> {
     const challenge = authChallengeSchema.parse(
       await this.relay.postJson("/v1/auth/challenge", {
-        username,
+        username: credentials.username,
         deviceId: credentials.deviceId
       })
     );
-    const signature = nacl.sign.detached(
-      base64ToBytes(challenge.nonce),
-      base64ToBytes(credentials.signingSecretKey)
-    );
+    const signature = await key.sign(base64ToBytes(challenge.nonce));
     const verified = authVerifySchema.parse(
       await this.relay.postJson("/v1/auth/verify", {
         challengeId: challenge.challengeId,
         signature: bytesToBase64(signature)
       })
     );
-    return verified.accessToken;
+    if (
+      verified.auth.username !== credentials.username ||
+      verified.auth.deviceId !== credentials.deviceId
+    ) {
+      throw new Error("The relay signed this phone in as someone else.");
+    }
+    this.accessToken = verified.accessToken;
+    this.userId = verified.auth.userId;
+    this.deviceId = credentials.deviceId;
+    this.deviceKey = key;
   }
 
   private async startConversation(): Promise<void> {
-    if (!this.state || !this.accessToken) return;
+    const { state, token } = this.session();
     this.renderWaiting(
-      `Waiting for ${escapeHtml(this.state.friendUsername)}…`,
+      `Waiting for ${escapeHtml(state.friendUsername)}…`,
       "Ask them to choose “I’ll join.”"
     );
-    const lookup = await this.relay.get(
-      `/v1/users/lookup?username=${encodeURIComponent(this.state.friendUsername)}`,
-      this.accessToken
-    );
-    if (lookup.status === 404) {
-      window.setTimeout(() => void this.startConversation(), POLL_MS);
-      return;
-    }
-    if (!lookup.ok) throw await responseError(lookup);
+    await this.poll(async () => {
+      const lookup = await this.relay.get(lookupPath(state.friendUsername), token);
+      if (lookup.status === 404) return undefined;
+      if (!lookup.ok) throw await responseError(lookup);
+      return true;
+    });
     const created = conversationSchema.parse(
       await this.relay.postJson(
         "/v1/conversations",
-        { recipientUsername: this.state.friendUsername },
-        this.accessToken
+        { recipientUsername: state.friendUsername },
+        token
       )
     );
-    this.state.conversationId = created.conversationId;
-    saveJson(STATE_KEY, this.state);
+    state.conversationId = created.conversationId;
+    saveJson(STATE_KEY, state);
     await this.waitForConversation(created.conversationId);
   }
 
   private async waitForInvite(): Promise<void> {
-    if (!this.state || !this.accessToken) return;
+    const { state, token } = this.session();
     this.renderWaiting(
-      `Waiting for ${escapeHtml(this.state.friendUsername)}…`,
+      `Waiting for ${escapeHtml(state.friendUsername)}…`,
       "They must tap “Start test.”"
     );
-    const invites = invitesSchema.parse(
-      await this.relay.getJson("/v1/conversations/invites", this.accessToken)
-    );
-    const invite = invites.invites.find(
-      (item) => item.invitedByUsername === this.state?.friendUsername
-    );
-    if (!invite) {
-      window.setTimeout(() => void this.waitForInvite(), POLL_MS);
-      return;
-    }
+    const invite = await this.poll(async () => {
+      const invites = invitesSchema.parse(
+        await this.relay.getJson("/v1/conversations/invites", token)
+      );
+      return invites.invites.find(
+        (item) => item.invitedByUsername === state.friendUsername
+      );
+    });
     await this.relay.postJson(
       `/v1/conversations/${encodeURIComponent(invite.conversationId)}/accept`,
       {},
-      this.accessToken
+      token
     );
-    this.state.conversationId = invite.conversationId;
-    saveJson(STATE_KEY, this.state);
+    state.conversationId = invite.conversationId;
+    saveJson(STATE_KEY, state);
     await this.waitForConversation(invite.conversationId);
   }
 
   private async waitForConversation(conversationId: string): Promise<void> {
-    if (!this.state || !this.accessToken) return;
-    const status = conversationStatusSchema.parse(
-      await this.relay.getJson(
-        `/v1/conversations/${encodeURIComponent(conversationId)}`,
-        this.accessToken
-      )
-    );
-    if (status.status !== "active") {
+    const { state, token } = this.session();
+    await this.poll(async () => {
+      const status = conversationStatusSchema.parse(
+        await this.relay.getJson(
+          `/v1/conversations/${encodeURIComponent(conversationId)}`,
+          token
+        )
+      );
+      if (status.peerUsername !== state.friendUsername) {
+        throw new Error(
+          `This conversation is not with ${state.friendUsername}. Start a new test.`
+        );
+      }
+      if (status.status === "active") return true;
       this.renderWaiting(
-        `Waiting for ${escapeHtml(this.state.friendUsername)}…`,
+        `Waiting for ${escapeHtml(state.friendUsername)}…`,
         "Both people must keep this page open."
       );
-      window.setTimeout(
-        () => void this.waitForConversation(conversationId),
-        POLL_MS
-      );
-      return;
-    }
+      return undefined;
+    });
+    if (!(await this.checkFriendKeys())) return;
     await this.loadOrCreateSetup();
   }
 
+  /**
+   * Remembers the friend's signing keys the first time this phone sees them.
+   * Returns false, after showing a warning, if they changed since.
+   */
+  private async checkFriendKeys(): Promise<boolean> {
+    const { state, token } = this.session();
+    const lookup = await this.poll(async () =>
+      userLookupSchema.parse(
+        await this.relay.getJson(lookupPath(state.friendUsername), token)
+      )
+    );
+    if (lookup.username !== state.friendUsername) {
+      throw new Error(`The relay sent keys for someone other than ${state.friendUsername}.`);
+    }
+    const pins = readFriendPins(state.username);
+    const outcome = compareFriendKeys(pins[state.friendUsername] ?? null, lookup, Date.now());
+    if (outcome.kind === "changed") {
+      this.friend = null;
+      this.renderFriendKeyChanged();
+      return false;
+    }
+    if (outcome.kind === "pinned") {
+      pins[state.friendUsername] = outcome.pin;
+      saveJson(`${FRIEND_KEYS_PREFIX}${state.username}`, pins);
+    }
+    this.friend = outcome.pin;
+    return true;
+  }
+
   private async loadOrCreateSetup(): Promise<void> {
-    if (!this.state?.conversationId || !this.accessToken) return;
-    if (this.state.finishedMessage) {
+    const { state, token } = this.session();
+    const conversationId = state.conversationId;
+    if (!conversationId) throw new Error("This test has no conversation yet. Tap Try again.");
+    if (state.finishedMessage) {
       this.renderMessageFinished(
-        this.state.finishedMessage.direction,
-        this.state.finishedMessage.stampLabel
+        state.finishedMessage.direction,
+        state.finishedMessage.stampLabel
       );
       return;
     }
-    if (this.state.role === "join") {
-      const pendingMessage = await this.findPendingMessage();
-      if (pendingMessage) {
-        this.renderReceivedMessage(pendingMessage);
-        return;
+    const next = await this.poll(async (): Promise<SetupStep | undefined> => {
+      if (state.role === "join") {
+        const message = await this.findPendingMessage();
+        if (message) return { kind: "message", message };
       }
-    }
-    const active = activeSetupSchema.parse(
-      await this.relay.getJson(
-        `/v2/stamp-bundles/active?conversationId=${encodeURIComponent(this.state.conversationId)}`,
-        this.accessToken
-      )
-    );
-    if (active.setup) {
-      await this.showSetup(active.setup);
-      return;
-    }
-    if (this.state.currentBundleId) {
-      const previous = stampBundleDescriptorSchema.parse(
+      const active = activeSetupSchema.parse(
         await this.relay.getJson(
-          `/v2/stamp-bundles/${encodeURIComponent(this.state.currentBundleId)}`,
-          this.accessToken
+          `/v2/stamp-bundles/active?conversationId=${encodeURIComponent(conversationId)}`,
+          token
         )
       );
-      if (previous.state === "failed" || previous.state === "expired") {
-        this.renderStampStopped(previous);
+      if (active.setup) {
+        if (active.setup.descriptor.state === "ready" || nextOpenSlot(active.setup)) {
+          return { kind: "setup", setup: active.setup };
+        }
+        this.renderWaiting("Your stamps are copied.", "Waiting for your friend…");
+        return undefined;
+      }
+      if (state.currentBundleId) {
+        const previous = await this.fetchBundle(state.currentBundleId);
+        if (previous.state === "failed" || previous.state === "expired") {
+          return { kind: "stopped", descriptor: previous };
+        }
+      }
+      if (state.role === "join") {
+        this.renderWaiting("Your friend is starting…", "Keep this page open.");
+        return undefined;
+      }
+      return { kind: "create" };
+    });
+    switch (next.kind) {
+      case "message":
+        this.showIncomingMessage(next.message);
         return;
+      case "setup":
+        await this.showSetup(next.setup);
+        return;
+      case "stopped":
+        this.renderBundleStopped(next.descriptor);
+        return;
+      case "create": {
+        const response = createdSetupSchema.parse(
+          await this.relay.postJson(
+            "/v2/stamp-bundles",
+            { conversationId, shareCount: state.shareCount },
+            token
+          )
+        );
+        await this.showSetup(
+          stampBundleSetupSchema.parse({ ...response, completedShareIndexes: [] })
+        );
       }
     }
-    if (this.state.role === "join") {
-      this.renderWaiting("Your friend is starting…", "Keep this page open.");
-      window.setTimeout(() => void this.loadOrCreateSetup(), POLL_MS);
-      return;
-    }
-    const response = createdSetupSchema.parse(
-      await this.relay.postJson(
-        "/v2/stamp-bundles",
-        {
-          conversationId: this.state.conversationId,
-          shareCount: this.state.shareCount
-        },
-        this.accessToken
-      )
-    );
-    const created = stampBundleSetupSchema.parse({
-      ...response,
-      completedShareIndexes: []
-    });
-    await this.showSetup(created);
   }
 
   private async showSetup(setup: StampBundleSetup): Promise<void> {
-    if (this.state && this.state.currentBundleId !== setup.descriptor.bundleId) {
-      this.state.currentBundleId = setup.descriptor.bundleId;
-      saveJson(STATE_KEY, this.state);
+    const { state } = this.session();
+    if (state.currentBundleId !== setup.descriptor.bundleId) {
+      state.currentBundleId = setup.descriptor.bundleId;
+      saveJson(STATE_KEY, state);
     }
     if (setup.descriptor.state === "ready") {
-      if (this.state?.role === "start") {
+      if (state.role === "start") {
+        const check = checkOutgoingStamp(setup.descriptor, {
+          ownUserId: this.requireUserId(),
+          stampBundleId: state.currentBundleId,
+          friend: this.requireFriend()
+        });
+        if (!check.ok) {
+          this.renderStampStopped(
+            formatPublicStampLabel(setup.descriptor.bundleId),
+            "Stamp refused",
+            `${check.reason} Someone may be trying to trick you.`
+          );
+          return;
+        }
         this.renderSendMessage(setup.descriptor);
       } else {
         await this.waitForMessage(setup.descriptor);
       }
       return;
     }
-    const complete = new Set(setup.completedShareIndexes);
-    const slot = [...setup.helperSlots]
-      .sort((a, b) => a.shareIndex - b.shareIndex)
-      .find((item) => !complete.has(item.shareIndex));
+    const slot = nextOpenSlot(setup);
     if (!slot) {
-      this.renderWaiting("Your stamps are copied.", "Waiting for your friend…");
-      window.setTimeout(() => void this.loadOrCreateSetup(), POLL_MS);
+      await this.loadOrCreateSetup();
       return;
     }
     this.renderScanner(setup, slot.shareIndex);
   }
 
-  private async findPendingMessage(
-    bundleId?: string
-  ): Promise<SignedStampCiphertextMessage | null> {
-    if (!this.state?.conversationId || !this.accessToken) return null;
+  private async fetchBundle(bundleId: string): Promise<StampBundleDescriptor> {
+    const { token } = this.session();
+    return stampBundleDescriptorSchema.parse(
+      await this.relay.getJson(
+        `/v2/stamp-bundles/${encodeURIComponent(bundleId)}`,
+        token
+      )
+    );
+  }
+
+  /** Any waiting message in this conversation. It is checked before it is shown. */
+  private async findPendingMessage(): Promise<SignedStampCiphertextMessage | null> {
+    const { state, token } = this.session();
     const pending = pendingStampMessagesSchema.parse(
-      await this.relay.getJson("/v2/stamp-messages", this.accessToken)
+      await this.relay.getJson("/v2/stamp-messages", token)
     );
     return pending.messages.find(
-      (message) =>
-        message.conversationId === this.state?.conversationId &&
-        (!bundleId || message.bundleId === bundleId)
+      (message) => message.conversationId === state.conversationId
     ) ?? null;
   }
 
   private async waitForMessage(descriptor: StampBundleDescriptor): Promise<void> {
-    const pendingMessage = await this.findPendingMessage(descriptor.bundleId);
-    if (pendingMessage) {
-      this.renderReceivedMessage(pendingMessage);
-      return;
-    }
+    const { state } = this.session();
     this.renderWaiting(
-      `Waiting for ${escapeHtml(this.state?.friendUsername ?? "your friend")} to send…`,
+      `Waiting for ${escapeHtml(state.friendUsername)} to send…`,
       `Keep this open. Have ${formatPublicStampLabel(descriptor.bundleId)} on paper.`
     );
-    window.setTimeout(() => void this.waitForMessage(descriptor), POLL_MS);
+    const next = await this.poll(async (): Promise<SetupStep | undefined> => {
+      const message = await this.findPendingMessage();
+      if (message) return { kind: "message", message };
+      const current = await this.fetchBundle(descriptor.bundleId);
+      if (current.state === "failed" || current.state === "expired") {
+        return { kind: "stopped", descriptor: current };
+      }
+      return undefined;
+    });
+    if (next.kind === "message") {
+      this.showIncomingMessage(next.message);
+    } else if (next.kind === "stopped") {
+      this.renderBundleStopped(next.descriptor);
+    }
+  }
+
+  /** Shows the letters only if every check passes. */
+  private showIncomingMessage(message: SignedStampCiphertextMessage): void {
+    const { state } = this.session();
+    const check = checkIncomingMessage(message, {
+      ownUserId: this.requireUserId(),
+      conversationId: state.conversationId ?? "",
+      stampBundleId: state.currentBundleId,
+      friend: this.requireFriend()
+    });
+    if (check.ok) {
+      this.renderReceivedMessage(message);
+    } else {
+      this.renderMessageRefused(message, check.reason);
+    }
+  }
+
+  private requireUserId(): string {
+    if (!this.userId) throw new Error("This phone is not signed in. Tap Try again.");
+    return this.userId;
+  }
+
+  private requireFriend(): FriendPin {
+    if (!this.friend) throw new Error("Your friend’s keys are not loaded. Tap Try again.");
+    return this.friend;
   }
 
   private renderSendMessage(descriptor: StampBundleDescriptor): void {
     const stampLabel = formatPublicStampLabel(descriptor.bundleId);
-    this.app.innerHTML = shell(`
+    this.show(`
       <section class="step message-step" aria-labelledby="send-title">
         <p class="eyebrow">${stampLabel} · Ready</p>
         <h1 id="send-title">Enter the encoded letters.</h1>
@@ -516,19 +753,11 @@ class MainPhoneFlow {
     descriptor: StampBundleDescriptor,
     rawCiphertext: string
   ): Promise<void> {
-    if (!this.state || !this.accessToken) return;
     const typed = normalizeCiphertext(rawCiphertext);
     const button = this.app.querySelector<HTMLButtonElement>("#send-message");
     const error = this.app.querySelector<HTMLElement>("#cipher-error");
     if (!typed) {
       if (error) error.textContent = "Enter at least one encoded letter.";
-      return;
-    }
-    const credentials = readJson<BrowserCredentials>(
-      `${CREDENTIALS_PREFIX}${this.state.username}`
-    );
-    if (!credentials) {
-      this.renderError("This phone’s signing key is missing.", () => void this.connect());
       return;
     }
     if (button) {
@@ -537,31 +766,36 @@ class MainPhoneFlow {
     }
     if (error) error.textContent = "";
     try {
+      const { state, token } = this.session();
+      const key = this.deviceKey;
+      if (!key || !this.deviceId) {
+        throw new Error("This phone is not signed in. Reload the page and try again.");
+      }
       // Every message leaves this phone at the full stamp length so the relay
       // cannot learn how long the real message is.
-      const ciphertext = padStampCiphertext(typed);
-      const signingKey = base64ToBytes(credentials.signingSecretKey);
-      const message = signStampCiphertextMessage(
-        {
-          version: STAMP_PROTOCOL_VERSION,
-          messageId: `webmsg_${crypto.randomUUID().replace(/-/g, "")}`,
-          conversationId: this.state.conversationId!,
-          bundleId: descriptor.bundleId,
-          senderUserId: descriptor.initiatorUserId,
-          recipientUserId: descriptor.recipientUserId,
-          ciphertext,
-          createdAtMs: Date.now(),
-          senderSigningKeyId: credentials.deviceId
-        },
-        signingKey
-      );
-      signingKey.fill(0);
+      const unsigned = unsignedStampCiphertextMessageSchema.parse({
+        version: STAMP_PROTOCOL_VERSION,
+        messageId: `webmsg_${crypto.randomUUID().replace(/-/g, "")}`,
+        conversationId: state.conversationId,
+        bundleId: descriptor.bundleId,
+        senderUserId: this.requireUserId(),
+        recipientUserId: this.requireFriend().userId,
+        ciphertext: padStampCiphertext(typed),
+        createdAtMs: Date.now(),
+        senderSigningKeyId: this.deviceId
+      });
+      const signature = await key.sign(encodeStampCiphertextMessageForSigning(unsigned));
+      const message = signedStampCiphertextMessageSchema.parse({
+        ...unsigned,
+        signature: bytesToBase64(signature)
+      });
+      // The friend refuses anything whose signature fails, so catch a broken
+      // browser here rather than on their screen.
+      if (!verifyStampCiphertextMessageSignature(message, key.publicKey)) {
+        throw new Error("This browser made a bad signature. Try another browser.");
+      }
       sentStampMessageSchema.parse(
-        await this.relay.postJson(
-          "/v2/stamp-messages",
-          message,
-          this.accessToken
-        )
+        await this.relay.postJson("/v2/stamp-messages", message, token)
       );
       this.finishMessage("sent", formatPublicStampLabel(descriptor.bundleId));
     } catch (sendError) {
@@ -575,7 +809,7 @@ class MainPhoneFlow {
 
   private renderReceivedMessage(message: SignedStampCiphertextMessage): void {
     const stampLabel = formatPublicStampLabel(message.bundleId);
-    this.app.innerHTML = shell(`
+    this.show(`
       <section class="step message-step" aria-labelledby="receive-title">
         <p class="eyebrow">${stampLabel} · New message</p>
         <h1 id="receive-title">Copy these encoded letters.</h1>
@@ -588,20 +822,67 @@ class MainPhoneFlow {
     this.onClick("decoded-message", () => void this.acknowledgeMessage(message));
   }
 
+  private renderMessageRefused(
+    message: SignedStampCiphertextMessage,
+    reason: string
+  ): void {
+    const friendName = escapeHtml(this.state?.friendUsername ?? "your friend");
+    this.show(`
+      <section class="step status-step" aria-labelledby="refused-title">
+        <p class="eyebrow error-eyebrow">Message refused</p>
+        <h1 id="refused-title">Don’t decode this message.</h1>
+        <p class="detail">${escapeHtml(reason)} Someone may be trying to trick you, so this phone will not show its letters.</p>
+        <p class="detail">Call ${friendName} from a phone that is not this one and tell them.</p>
+        <button class="primary-button" id="discard-message" type="button">Throw it away</button>
+      </section>
+    `);
+    this.onClick("discard-message", () => void this.discardMessage(message, reason));
+  }
+
+  private async discardMessage(
+    message: SignedStampCiphertextMessage,
+    reason: string
+  ): Promise<void> {
+    const button = this.app.querySelector<HTMLButtonElement>("#discard-message");
+    if (button) {
+      button.disabled = true;
+      button.textContent = "Throwing it away…";
+    }
+    try {
+      const { state, token } = this.session();
+      await this.relay.postJson(
+        "/v2/stamp-messages/ack",
+        { messageId: message.messageId },
+        token
+      );
+      if (state.currentBundleId && message.bundleId === state.currentBundleId) {
+        this.renderStampStopped(
+          formatPublicStampLabel(message.bundleId),
+          "Stamp stopped",
+          "A message on this stamp did not pass the checks."
+        );
+        return;
+      }
+      void this.run(() => this.loadOrCreateSetup());
+    } catch (error) {
+      this.renderError(readError(error), () => this.renderMessageRefused(message, reason));
+    }
+  }
+
   private async acknowledgeMessage(
     message: SignedStampCiphertextMessage
   ): Promise<void> {
-    if (!this.accessToken) return;
     const button = this.app.querySelector<HTMLButtonElement>("#decoded-message");
     if (button) {
       button.disabled = true;
       button.textContent = "Finishing…";
     }
     try {
+      const { token } = this.session();
       await this.relay.postJson(
         "/v2/stamp-messages/ack",
         { messageId: message.messageId },
-        this.accessToken
+        token
       );
       this.finishMessage("received", formatPublicStampLabel(message.bundleId));
     } catch (error) {
@@ -623,7 +904,7 @@ class MainPhoneFlow {
     direction: "sent" | "received",
     stampLabel: string
   ): void {
-    this.app.innerHTML = shell(`
+    this.show(`
       <section class="step status-step" aria-labelledby="done-title">
         <div class="done-mark" aria-hidden="true">✓</div>
         <p class="eyebrow">${direction === "sent" ? "Message sent" : "Message decoded"}</p>
@@ -641,7 +922,7 @@ class MainPhoneFlow {
   private renderScanner(setup: StampBundleSetup, shareIndex: number): void {
     this.destroyScanner();
     const friendName = escapeHtml(this.state?.friendUsername ?? "Your friend");
-    this.app.innerHTML = shell(`
+    this.show(`
       <section class="scan-step" aria-labelledby="scan-title">
         ${progressMarkup(shareIndex, setup.helperSlots.length)}
         <p class="eyebrow">Matching stamp ${shareIndex + 1}</p>
@@ -679,54 +960,77 @@ class MainPhoneFlow {
     setup: StampBundleSetup,
     pairId: string
   ): Promise<void> {
-    if (!this.accessToken) return;
+    if (!this.scanner) return;
+    let claim: StampHelperAttachmentClaim;
     try {
       const payload = stampHelperQrPayloadSchema.parse(JSON.parse(rawData));
       this.destroyScanner();
-      const linkCode = createLinkCode();
-      const claim = stampHelperAttachmentClaimSchema.parse(
+      const { token } = this.session();
+      claim = stampHelperAttachmentClaimSchema.parse(
         await this.relay.postJson(
           "/v2/stamp-helpers/attach",
           {
             bundleId: setup.descriptor.bundleId,
             pairId,
             registrationId: payload.registrationId,
-            linkCode
+            linkCode: createLinkCode()
           },
-          this.accessToken
+          token
         )
       );
-      this.renderClaim(claim, "pending", setup.helperSlots.length);
-      await this.pollClaim(claim, setup.helperSlots.length);
     } catch (error) {
+      this.destroyScanner();
       this.renderError(
         `That QR could not be linked. ${readError(error)}`,
-        () => void this.loadOrCreateSetup()
+        () => void this.run(() => this.loadOrCreateSetup())
       );
+      return;
     }
+    await this.run(() => this.pollClaim(claim, setup.helperSlots.length));
   }
 
   private async pollClaim(
     claim: StampHelperAttachmentClaim,
     total: number
   ): Promise<void> {
-    if (!this.accessToken || this.stopped) return;
-    const status = stampHelperAttachmentClaimStatusSchema.parse(
-      await this.relay.getJson(
-        `/v2/stamp-helper-claims/${encodeURIComponent(claim.claimId)}`,
-        this.accessToken
-      )
-    );
-    this.renderClaim(claim, status.state, total);
-    if (status.state === "completed") {
-      await this.loadOrCreateSetup();
+    const { token } = this.session();
+    let shown: StampHelperAttachmentClaimStatus["state"] = "pending";
+    this.renderClaim(claim, shown, total);
+    const outcome = await this.poll(async (): Promise<ClaimOutcome | undefined> => {
+      const status = stampHelperAttachmentClaimStatusSchema.parse(
+        await this.relay.getJson(
+          `/v2/stamp-helper-claims/${encodeURIComponent(claim.claimId)}`,
+          token
+        )
+      );
+      if (status.state !== shown) {
+        shown = status.state;
+        this.renderClaim(claim, shown, total);
+      }
+      if (status.state === "completed" || status.state === "expired") {
+        return { kind: "claim", state: status.state };
+      }
+      if (status.state === "approved") {
+        // A borrowed phone stops the whole stamp when codes do not match.
+        const bundle = await this.fetchBundle(claim.bundleId);
+        if (bundle.state === "failed" || bundle.state === "expired") {
+          return { kind: "stopped", descriptor: bundle };
+        }
+      }
+      return undefined;
+    });
+    if (outcome.kind === "stopped") {
+      this.renderBundleStopped(outcome.descriptor);
       return;
     }
-    if (status.state === "expired") {
-      this.renderError("That helper link expired.", () => void this.loadOrCreateSetup());
+    if (outcome.state === "expired") {
+      this.renderError(
+        "That helper link expired.",
+        () => void this.run(() => this.loadOrCreateSetup())
+      );
       return;
     }
-    window.setTimeout(() => void this.pollClaim(claim, total), POLL_MS);
+    await this.loadOrCreateSetup();
   }
 
   private renderClaim(
@@ -736,7 +1040,7 @@ class MainPhoneFlow {
   ): void {
     const approved = state === "approved" || state === "completed";
     const friendName = escapeHtml(this.state?.friendUsername ?? "the other person");
-    this.app.innerHTML = shell(`
+    this.show(`
       <section class="step" aria-labelledby="claim-title">
         ${progressMarkup(claim.shareIndex, total)}
         <p class="eyebrow">${approved ? `Phone ${claim.shareIndex + 1} linked` : "Say these digits"}</p>
@@ -748,16 +1052,23 @@ class MainPhoneFlow {
     `);
   }
 
-  private renderStampStopped(descriptor: StampBundleDescriptor): void {
-    const stampLabel = formatPublicStampLabel(descriptor.bundleId);
+  private renderBundleStopped(descriptor: StampBundleDescriptor): void {
     const failed = descriptor.state === "failed";
-    this.app.innerHTML = shell(`
+    this.renderStampStopped(
+      formatPublicStampLabel(descriptor.bundleId),
+      failed ? "Stamp stopped" : "Time ran out",
+      failed
+        ? "A check code did not match, or a borrowed phone stopped the setup. Someone may have interfered."
+        : "This stamp was not finished in time."
+    );
+  }
+
+  private renderStampStopped(stampLabel: string, eyebrow: string, reason: string): void {
+    this.show(`
       <section class="step status-step" aria-labelledby="stopped-title">
-        <p class="eyebrow error-eyebrow">${failed ? "Stamp stopped" : "Time ran out"}</p>
+        <p class="eyebrow error-eyebrow">${escapeHtml(eyebrow)}</p>
         <h1 id="stopped-title">Don’t use ${stampLabel}.</h1>
-        <p class="detail">${failed
-          ? "A check code did not match, or a borrowed phone stopped the setup. Someone may have interfered."
-          : "This stamp was not finished in time."}</p>
+        <p class="detail">${escapeHtml(reason)}</p>
         <p class="detail">Cross out every part of ${stampLabel} you wrote. Ask your friend to do the same.</p>
         <button class="primary-button" id="new-stamp" type="button">${this.state?.role === "start" ? "Make a new stamp" : "Wait for a new stamp"}</button>
       </section>
@@ -767,12 +1078,34 @@ class MainPhoneFlow {
         delete this.state.currentBundleId;
         saveJson(STATE_KEY, this.state);
       }
-      void this.loadOrCreateSetup();
+      void this.run(() => this.loadOrCreateSetup());
+    });
+  }
+
+  private renderFriendKeyChanged(): void {
+    const friendName = escapeHtml(this.state?.friendUsername ?? "your friend");
+    this.show(`
+      <section class="step status-step" aria-labelledby="key-title">
+        <p class="eyebrow error-eyebrow">Friend’s phone changed</p>
+        <h1 id="key-title">Stop this test.</h1>
+        <p class="detail">${friendName}’s phone key is not the one this phone saw first. Someone may be pretending to be ${friendName}.</p>
+        <p class="detail">Call ${friendName} from a phone that is not this one. Don’t use any stamp or message from this test.</p>
+        <button class="secondary-button" id="key-new-test" type="button">Start a new test</button>
+      </section>
+    `);
+    this.onClick("key-new-test", () => {
+      localStorage.removeItem(STATE_KEY);
+      this.state = null;
+      this.renderRoleChoice();
     });
   }
 
   private renderWaiting(title: string, detail: string): void {
-    this.app.innerHTML = shell(`
+    // Waits check the relay every few seconds. Redrawing the same screen each
+    // time would reset what a screen reader is reading.
+    const key = `${title}\n${detail}`;
+    if (this.waitingKey === key) return;
+    this.show(`
       <section class="step status-step" aria-labelledby="wait-title">
         <div class="pulse-mark" aria-hidden="true"><span></span></div>
         <p class="eyebrow">Making paper stamps</p>
@@ -780,10 +1113,11 @@ class MainPhoneFlow {
         <p class="detail">${detail}</p>
       </section>
     `);
+    this.waitingKey = key;
   }
 
   private renderError(message: string, retry: () => void): void {
-    this.app.innerHTML = shell(`
+    this.show(`
       <section class="step status-step" aria-labelledby="error-title">
         <p class="eyebrow error-eyebrow">Couldn’t continue</p>
         <h1 id="error-title">Try that again.</h1>
@@ -798,6 +1132,19 @@ class MainPhoneFlow {
       this.state = null;
       this.renderRoleChoice();
     });
+  }
+
+  private show(content: string): void {
+    this.waitingKey = null;
+    this.app.innerHTML = shell(content);
+  }
+
+  private showBanner(): void {
+    this.banner.hidden = false;
+  }
+
+  private hideBanner(): void {
+    this.banner.hidden = true;
   }
 
   private valueOf(id: string): string {
@@ -820,11 +1167,36 @@ class MainPhoneFlow {
   }
 }
 
+/** A relay reply that was not a success. */
+class RelayError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly retryAfterMs?: number
+  ) {
+    super(message);
+    this.name = "RelayError";
+  }
+}
+
+/** The request never got an answer. */
+class RelayNetworkError extends Error {
+  constructor() {
+    super("Can’t reach Sibyl. Check the connection and try again.");
+    this.name = "RelayNetworkError";
+  }
+}
+
+function isRetryable(error: unknown): boolean {
+  if (error instanceof RelayNetworkError) return true;
+  return error instanceof RelayError && (error.status >= 500 || error.status === 429);
+}
+
 class BrowserRelayClient {
   constructor(private readonly baseUrl: string) {}
 
   registerUser(credentials: BrowserCredentials): Promise<Response> {
-    return fetch(`${this.baseUrl}/v1/users/register`, {
+    return this.send(`${this.baseUrl}/v1/users/register`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -837,7 +1209,7 @@ class BrowserRelayClient {
   }
 
   get(path: string, token?: string): Promise<Response> {
-    return fetch(`${this.baseUrl}${path}`, {
+    return this.send(`${this.baseUrl}${path}`, {
       headers: token ? { authorization: `Bearer ${token}` } : undefined
     });
   }
@@ -849,7 +1221,7 @@ class BrowserRelayClient {
   }
 
   async postJson(path: string, body: unknown, token?: string): Promise<unknown> {
-    const response = await fetch(`${this.baseUrl}${path}`, {
+    const response = await this.send(`${this.baseUrl}${path}`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -859,6 +1231,47 @@ class BrowserRelayClient {
     });
     if (!response.ok) throw await responseError(response);
     return response.json();
+  }
+
+  private async send(url: string, init: RequestInit): Promise<Response> {
+    try {
+      return await fetch(url, init);
+    } catch {
+      throw new RelayNetworkError();
+    }
+  }
+}
+
+function createConnectionBanner(): HTMLElement {
+  const banner = document.createElement("div");
+  banner.className = "connection-banner";
+  banner.setAttribute("role", "status");
+  banner.textContent = "Can’t reach Sibyl. Trying again…";
+  banner.hidden = true;
+  document.body.append(banner);
+  return banner;
+}
+
+function nextOpenSlot(setup: StampBundleSetup): StampBundleSetup["helperSlots"][number] | undefined {
+  const complete = new Set(setup.completedShareIndexes);
+  return [...setup.helperSlots]
+    .sort((a, b) => a.shareIndex - b.shareIndex)
+    .find((item) => !complete.has(item.shareIndex));
+}
+
+function lookupPath(username: string): string {
+  return `/v1/users/lookup?username=${encodeURIComponent(username)}`;
+}
+
+function readFriendPins(username: string): Record<string, FriendPin> {
+  const raw = localStorage.getItem(`${FRIEND_KEYS_PREFIX}${username}`);
+  if (!raw) return {};
+  try {
+    return friendPinsSchema.parse(JSON.parse(raw));
+  } catch {
+    throw new Error(
+      "This phone’s saved keys for your friends are damaged. Start over with new test names."
+    );
   }
 }
 
@@ -894,16 +1307,28 @@ function shell(content: string): string {
   `;
 }
 
-function createCredentials(username: string): BrowserCredentials {
-  const signing = nacl.sign.keyPair();
+function createCredentials(
+  username: string,
+  key: DeviceSigningKey
+): BrowserCredentials {
+  // The relay still asks every device for an X25519 key. Stamps never use
+  // it, so the private half is thrown away at once.
   const x25519 = generateX25519KeyPair();
+  x25519.privateKey.fill(0);
   return {
     username,
     deviceId: `web_${crypto.randomUUID().replace(/-/g, "")}`,
-    signingPublicKey: bytesToBase64(signing.publicKey),
-    signingSecretKey: bytesToBase64(signing.secretKey),
-    x25519PublicKey: bytesToBase64(x25519.publicKey),
-    x25519PrivateKey: bytesToBase64(x25519.privateKey)
+    signingPublicKey: bytesToBase64(key.publicKey),
+    x25519PublicKey: bytesToBase64(x25519.publicKey)
+  };
+}
+
+function publicCredentials(saved: SavedCredentials): BrowserCredentials {
+  return {
+    username: saved.username,
+    deviceId: saved.deviceId,
+    signingPublicKey: saved.signingPublicKey,
+    x25519PublicKey: saved.x25519PublicKey
   };
 }
 
@@ -918,12 +1343,20 @@ function createLinkCode(): string {
   return String(value % 1_000_000).padStart(6, "0");
 }
 
-async function responseError(response: Response): Promise<Error> {
+async function responseError(response: Response): Promise<RelayError> {
+  const retryAfter = Number(response.headers.get("retry-after"));
+  const retryAfterMs = Number.isFinite(retryAfter) && retryAfter > 0
+    ? retryAfter * 1_000
+    : undefined;
   try {
     const payload = (await response.json()) as { error?: string };
-    return new Error(payload.error || `Request failed (${response.status})`);
+    return new RelayError(
+      payload.error || `Request failed (${response.status})`,
+      response.status,
+      retryAfterMs
+    );
   } catch {
-    return new Error(`Request failed (${response.status})`);
+    return new RelayError(`Request failed (${response.status})`, response.status, retryAfterMs);
   }
 }
 

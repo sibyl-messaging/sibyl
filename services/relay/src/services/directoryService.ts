@@ -9,6 +9,7 @@ export interface UserLookupResult {
   devices: Array<{
     id: string;
     x25519PublicKey: string;
+    signingPublicKey: string;
   }>;
 }
 
@@ -42,10 +43,12 @@ export class DirectoryService {
     const devices = await this.pool.query<{
       id: string;
       x25519_public_key: string;
+      signing_public_key: string;
     }>(
-      `SELECT id, x25519_public_key
+      `SELECT id, x25519_public_key, signing_public_key
        FROM devices
-       WHERE user_id = $1`,
+       WHERE user_id = $1
+       ORDER BY created_at ASC, id ASC`,
       [row.id]
     );
 
@@ -55,7 +58,10 @@ export class DirectoryService {
       status: row.status,
       devices: devices.rows.map((device) => ({
         id: device.id,
-        x25519PublicKey: device.x25519_public_key
+        x25519PublicKey: device.x25519_public_key,
+        // Friends pin this key so a message signed by any other key, for
+        // example one swapped in by the relay, is refused before decoding.
+        signingPublicKey: device.signing_public_key
       }))
     };
   }
