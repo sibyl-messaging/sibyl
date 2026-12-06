@@ -2,6 +2,7 @@ import { randomBytes } from "@noble/hashes/utils.js";
 import {
   formatPublicStampLabel,
   generateX25519KeyPair,
+  padStampCiphertext,
   signStampCiphertextMessage,
   signedStampCiphertextMessageSchema,
   stampBundleSetupSchema,
@@ -450,7 +451,7 @@ class MainPhoneFlow {
       <section class="step message-step" aria-labelledby="send-title">
         <p class="eyebrow">${stampLabel} · Ready</p>
         <h1 id="send-title">Enter the encoded letters.</h1>
-        <p class="detail">Write and encode the real message on paper first.</p>
+        <p class="detail">First put this phone out of sight. Write the real message on paper, end it with XX, and encode it.</p>
         <form id="cipher-form" class="cipher-form">
           <label for="ciphertext">Encoded letters only</label>
           <textarea
@@ -470,6 +471,7 @@ class MainPhoneFlow {
           </div>
           <button class="primary-button" id="send-message" type="submit" disabled>Send encoded message</button>
         </form>
+        <p class="detail">Sibyl fills any unused letters with random ones, so every message looks 26 letters long.</p>
         <p class="privacy-note"><strong>Never type the original message here.</strong></p>
       </section>
     `);
@@ -494,10 +496,10 @@ class MainPhoneFlow {
     rawCiphertext: string
   ): Promise<void> {
     if (!this.state || !this.accessToken) return;
-    const ciphertext = normalizeCiphertext(rawCiphertext);
+    const typed = normalizeCiphertext(rawCiphertext);
     const button = this.app.querySelector<HTMLButtonElement>("#send-message");
     const error = this.app.querySelector<HTMLElement>("#cipher-error");
-    if (!ciphertext) {
+    if (!typed) {
       if (error) error.textContent = "Enter at least one encoded letter.";
       return;
     }
@@ -514,6 +516,9 @@ class MainPhoneFlow {
     }
     if (error) error.textContent = "";
     try {
+      // Every message leaves this phone at the full stamp length so the relay
+      // cannot learn how long the real message is.
+      const ciphertext = padStampCiphertext(typed);
       const signingKey = base64ToBytes(credentials.signingSecretKey);
       const message = signStampCiphertextMessage(
         {
@@ -554,7 +559,7 @@ class MainPhoneFlow {
         <p class="eyebrow">${stampLabel} · New message</p>
         <h1 id="receive-title">Copy these encoded letters.</h1>
         <div class="encoded-strip" aria-label="Encoded message">${formatCiphertext(message.ciphertext)}</div>
-        <p class="detail">Decode them on paper with ${stampLabel}.</p>
+        <p class="detail">Then put this phone out of sight and decode them on paper with ${stampLabel}. The message ends at XX. Any letters after that are random filler.</p>
         <button class="primary-button" id="decoded-message" type="button">I decoded it and crossed it out</button>
         <p class="privacy-note"><strong>Never type the decoded message here.</strong></p>
       </section>
@@ -714,9 +719,9 @@ class MainPhoneFlow {
       <section class="step" aria-labelledby="claim-title">
         ${progressMarkup(claim.shareIndex, total)}
         <p class="eyebrow">${approved ? `Phone ${claim.shareIndex + 1} linked` : "Say these digits"}</p>
-        <h1 id="claim-title">${approved ? "Keep the borrowed phone open." : "Show this code to the borrowed phone."}</h1>
+        <h1 id="claim-title">${approved ? "Now put this phone away." : "Show this code to the borrowed phone."}</h1>
         ${approved
-          ? `<div class="pulse-mark" aria-hidden="true"><span></span></div><p class="detail">Its numbers appear after ${friendName} links Phone ${claim.shareIndex + 1}.</p>`
+          ? `<div class="pulse-mark" aria-hidden="true"><span></span></div><p class="detail">Put it face down in a bag or another room before the borrowed phone shows its numbers. Come back for it when the borrowed phone says Done.</p><p class="detail">The numbers appear after ${friendName} links Phone ${claim.shareIndex + 1}.</p>`
           : `<div class="link-code" aria-label="Link code ${claim.linkCode}">${claim.linkCode.slice(0, 3)} ${claim.linkCode.slice(3)}</div><p class="detail">A photograph of its QR is not enough.</p>`}
       </section>
     `);
