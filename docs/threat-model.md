@@ -59,6 +59,10 @@ The relay should not receive stamp values or plaintext. It can observe metadata,
 
 One helper handles one share, not the complete bundle. Compromising one of several independent helpers should reveal only that share. Compromising every required helper on one side, recording their screens, or recovering their transient secrets defeats the trust split.
 
+### Swapped borrowed-phone page
+
+Whoever controls the server that hosts the borrowed-phone page could send a page that leaks stamp numbers. The page lives at its own address (`apps/stamp-helper`), apart from the main-phone app, with a strict Content-Security-Policy that lets it talk only to the relay. Every release is built twice, checked to be identical, and published with a signed build-provenance attestation. An hourly public workflow downloads the live page and fails if any file it serves lacks an attestation from this repository. This makes a swap visible after the fact. It does not stop one, and a server that shows the real page to the monitor and a different page to one chosen person is not caught.
+
 ### Paper compromise
 
 Anyone who sees every paper share for a bundle and its ciphertext can recover the message. Sibyl does not protect against cameras, physical search, coercion, handwriting leakage, or failure to destroy used stamps.

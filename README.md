@@ -28,7 +28,8 @@ The current helper protocol uses X25519 HPKE, HKDF-SHA256, rejection sampling fo
 
 | Path | Status | Purpose |
 | --- | --- | --- |
-| `apps/helper-web` | Current prototype | Main-phone and borrowed-phone browser flows |
+| `apps/helper-web` | Current prototype | Main-phone browser flow, onboarding, and printable wheels |
+| `apps/stamp-helper` | Current prototype | Borrowed-phone page, served alone at [sibyl-helper.vercel.app](https://sibyl-helper.vercel.app) with a strict CSP and attested builds |
 | `packages/protocol/src/stamp` | Current protocol | Paper-share derivation, lifecycle rules, signatures, and wheel math |
 | `services/relay` | Current, with legacy routes | Authentication, pairing coordination, bundle state, and ciphertext delivery |
 | `scripts/generate_paper_cipher_wheel.py` | Current asset source | Generates the printable paper wheel |
@@ -52,9 +53,10 @@ In a second terminal:
 
 ```sh
 npm run --workspace @sibyl/helper-web dev
+npm run --workspace @sibyl/stamp-helper dev
 ```
 
-Open `http://localhost:4173`. The helper web app proxies Protocol v2 requests to the local relay on port 8080.
+Open `http://localhost:4173` for main phones and `http://localhost:4176` for borrowed phones. The helper web app proxies Protocol v2 requests to the local relay on port 8080.
 
 ## Verify
 
