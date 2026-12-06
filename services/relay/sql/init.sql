@@ -85,6 +85,11 @@ ALTER TABLE stamp_bundles
   ADD COLUMN IF NOT EXISTS protocol_version SMALLINT NOT NULL DEFAULT 2,
   ADD COLUMN IF NOT EXISTS failed_reason TEXT;
 
+-- When the bundle became consumed, failed or expired. Finished bundles are
+-- deleted 30 days after this.
+ALTER TABLE stamp_bundles
+  ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ;
+
 CREATE TABLE IF NOT EXISTS stamp_helper_pairs (
   id TEXT PRIMARY KEY,
   bundle_id TEXT NOT NULL REFERENCES stamp_bundles(id) ON DELETE CASCADE,
@@ -100,7 +105,7 @@ CREATE TABLE IF NOT EXISTS stamp_helper_pairs (
 CREATE TABLE IF NOT EXISTS stamp_helper_registrations (
   id TEXT PRIMARY KEY,
   access_token_hash TEXT NOT NULL UNIQUE,
-  hpke_public_key TEXT NOT NULL,
+  hpke_public_key TEXT,
   expires_at TIMESTAMPTZ NOT NULL,
   attached_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -112,6 +117,27 @@ ALTER TABLE stamp_helper_registrations
   ADD COLUMN IF NOT EXISTS check_commitment TEXT,
   ADD COLUMN IF NOT EXISTS check_nonce TEXT,
   ADD COLUMN IF NOT EXISTS check_revealed_at TIMESTAMPTZ;
+
+-- The relay deletes a helper's public key once its pair is confirmed or its
+-- stamp is stopped. Databases made before that have the key as NOT NULL; only
+-- touch the column (which locks the table) while that is still so.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM pg_attribute
+    WHERE attrelid = 'stamp_helper_registrations'::regclass
+      AND attname = 'hpke_public_key'
+      AND attnotnull
+  ) THEN
+    ALTER TABLE stamp_helper_registrations
+      ALTER COLUMN hpke_public_key DROP NOT NULL;
+  END IF;
+END
+$$;
+
+CREATE INDEX IF NOT EXISTS stamp_helper_registrations_expires_idx
+  ON stamp_helper_registrations (expires_at);
 
 CREATE TABLE IF NOT EXISTS stamp_helper_sides (
   pair_id TEXT NOT NULL REFERENCES stamp_helper_pairs(id) ON DELETE CASCADE,
@@ -161,12 +187,14 @@ CREATE TABLE IF NOT EXISTS stamp_messages (
   signature TEXT NOT NULL,
   client_created_at TIMESTAMPTZ NOT NULL,
   accepted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  -- No longer written: an acknowledged message is deleted. The sweep removes
+  -- rows acknowledged before that.
   acknowledged_at TIMESTAMPTZ
 );
 
--- Databases made before protocol v3 only allow version 2 messages. This runs
--- on every cold start, so it only touches the constraint (which locks the
--- table) when the stored definition is not already the current one.
+-- Databases made before protocol v3 only allow version 2 messages. This file
+-- runs again whenever it changes, so it only touches the constraint (which
+-- locks the table) when the stored definition is not already the current one.
 DO $$
 BEGIN
   IF NOT EXISTS (
@@ -187,3 +215,35 @@ $$;
 CREATE INDEX IF NOT EXISTS stamp_messages_recipient_pending_idx
   ON stamp_messages (recipient_user_id, accepted_at)
   WHERE acknowledged_at IS NULL;
+
+-- One row. A sweep runs only for the request whose UPDATE moves last_run_at
+-- forward, so many relay instances never sweep at the same time.
+CREATE TABLE IF NOT EXISTS relay_maintenance (
+  id SMALLINT PRIMARY KEY CHECK (id = 1),
+  last_run_at TIMESTAMPTZ NOT NULL
+);
+
+INSERT INTO relay_maintenance (id, last_run_at)
+VALUES (1, 'epoch')
+ON CONFLICT (id) DO NOTHING;
+
+-- Fixed-window request counters. subject is an HMAC of the client address,
+-- token or user id, never the raw value. Old windows are swept.
+CREATE TABLE IF NOT EXISTS rate_limit_windows (
+  bucket TEXT NOT NULL,
+  subject BYTEA NOT NULL,
+  window_start TIMESTAMPTZ NOT NULL,
+  hits INTEGER NOT NULL,
+  PRIMARY KEY (bucket, subject, window_start)
+);
+
+CREATE INDEX IF NOT EXISTS rate_limit_windows_start_idx
+  ON rate_limit_windows (window_start);
+
+-- The SHA-256 of this file from its last run. A cold start skips the file
+-- while it matches.
+CREATE TABLE IF NOT EXISTS schema_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

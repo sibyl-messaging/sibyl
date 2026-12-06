@@ -1,9 +1,11 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 
+import { RATE_LIMITS } from "../services/rateLimiter.js";
 import { HttpError } from "../utils/httpError.js";
 import type { ServiceContainer, WsHubLike } from "../types/services.js";
 import { requireAuth } from "./authGuard.js";
+import { limitByAddress, RateLimitError } from "./rateLimit.js";
 import { registerStampRoutes } from "./stampRoutes.js";
 
 type RegisterBody = {
@@ -135,6 +137,9 @@ export async function registerRoutes(
   wsHub: WsHubLike
 ): Promise<void> {
   app.setErrorHandler((error, _request, reply) => {
+    if (error instanceof RateLimitError) {
+      reply.header("retry-after", String(error.retryAfterSeconds));
+    }
     if (error instanceof HttpError) {
       reply.status(error.statusCode).send({
         error: error.message
@@ -155,25 +160,42 @@ export async function registerRoutes(
     });
   });
 
-  app.post("/v1/users/register", async (request) => {
-    const body = parseRegisterBody(request.body);
-    const result = await services.authService.registerUser(body);
-    return {
-      userId: result.userId,
-      username: body.username.trim().toLowerCase(),
-      deviceId: body.deviceId
-    };
+  // Fastify's own 404 logs the full URL, query string included.
+  app.setNotFoundHandler((_request, reply) => {
+    reply.status(404).send({ error: "Not found" });
   });
 
-  app.post("/v1/auth/challenge", async (request) => {
-    const body = parseChallengeBody(request.body);
-    return services.authService.createChallenge(body.username, body.deviceId);
-  });
+  app.post(
+    "/v1/users/register",
+    { preHandler: limitByAddress(services, RATE_LIMITS.accountRegister) },
+    async (request) => {
+      const body = parseRegisterBody(request.body);
+      const result = await services.authService.registerUser(body);
+      return {
+        userId: result.userId,
+        username: body.username.trim().toLowerCase(),
+        deviceId: body.deviceId
+      };
+    }
+  );
 
-  app.post("/v1/auth/verify", async (request) => {
-    const body = parseVerifyBody(request.body);
-    return services.authService.verifyChallenge(body);
-  });
+  app.post(
+    "/v1/auth/challenge",
+    { preHandler: limitByAddress(services, RATE_LIMITS.authChallenge) },
+    async (request) => {
+      const body = parseChallengeBody(request.body);
+      return services.authService.createChallenge(body.username, body.deviceId);
+    }
+  );
+
+  app.post(
+    "/v1/auth/verify",
+    { preHandler: limitByAddress(services, RATE_LIMITS.authVerify) },
+    async (request) => {
+      const body = parseVerifyBody(request.body);
+      return services.authService.verifyChallenge(body);
+    }
+  );
 
   app.get("/v1/users/lookup", async (request, reply) => {
     const auth = await requireAuth(request, reply, services);

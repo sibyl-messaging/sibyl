@@ -12,8 +12,14 @@ import {
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 
+import { RATE_LIMITS } from "../services/rateLimiter.js";
 import type { ServiceContainer, WsHubLike } from "../types/services.js";
 import { requireAuth } from "./authGuard.js";
+import {
+  enforceRateLimit,
+  limitByAddress,
+  limitHelperCall
+} from "./rateLimit.js";
 
 const bundleParamsSchema = z
   .object({
@@ -44,6 +50,8 @@ export async function registerStampRoutes(
   services: ServiceContainer,
   wsHub: WsHubLike
 ): Promise<void> {
+  const helperCall = { preHandler: limitHelperCall(services) };
+
   app.post("/v2/stamp-bundles", async (request, reply) => {
     const auth = await requireAuth(request, reply, services);
     if (!auth) {
@@ -97,17 +105,24 @@ export async function registerStampRoutes(
     return services.stampService.getBundle(params.bundleId, auth.userId);
   });
 
-  app.post("/v2/stamp-helpers/register", async (request, reply) => {
-    const body = registerStampHelperRequestSchema.parse(request.body);
-    const registration = await services.stampService.registerHelper(body);
-    return reply.status(201).send(registration);
-  });
+  app.post(
+    "/v2/stamp-helpers/register",
+    { preHandler: limitByAddress(services, RATE_LIMITS.helperRegister) },
+    async (request, reply) => {
+      const body = registerStampHelperRequestSchema.parse(request.body);
+      const registration = await services.stampService.registerHelper(body);
+      return reply.status(201).send(registration);
+    }
+  );
 
   app.post("/v2/stamp-helpers/attach", async (request, reply) => {
     const auth = await requireAuth(request, reply, services);
     if (!auth) {
       return reply;
     }
+    await enforceRateLimit(request, services, [
+      { rule: RATE_LIMITS.helperAttach, subject: auth.userId }
+    ]);
     const body = attachStampHelperRequestSchema.parse(request.body);
     return services.stampService.attachHelper(body, auth.userId);
   });
@@ -121,7 +136,7 @@ export async function registerStampRoutes(
     return services.stampService.getAttachmentClaim(params.claimId, auth.userId);
   });
 
-  app.post("/v2/stamp-helpers/approve", async (request) => {
+  app.post("/v2/stamp-helpers/approve", helperCall, async (request) => {
     const body = approveStampHelperClaimRequestSchema.parse(request.body);
     const approved = await services.stampService.approveAttachmentClaim(body);
     const event = {
@@ -143,17 +158,17 @@ export async function registerStampRoutes(
     return approved.helper;
   });
 
-  app.post("/v2/stamp-helpers/status", async (request) => {
+  app.post("/v2/stamp-helpers/status", helperCall, async (request) => {
     const body = stampHelperCapabilityRequestSchema.parse(request.body);
     return services.stampService.getHelperStatus(body);
   });
 
-  app.post("/v2/stamp-helpers/encapsulation", async (request) => {
+  app.post("/v2/stamp-helpers/encapsulation", helperCall, async (request) => {
     const body = publishStampHelperEncapsulationRequestSchema.parse(request.body);
     return services.stampService.publishHpkeEncapsulation(body);
   });
 
-  app.post("/v2/stamp-helpers/confirm", async (request) => {
+  app.post("/v2/stamp-helpers/confirm", helperCall, async (request) => {
     const body = stampHelperCapabilityRequestSchema.parse(request.body);
     const confirmed = await services.stampService.confirmHelper(body);
     const event = {
@@ -175,12 +190,12 @@ export async function registerStampRoutes(
     return confirmed.helper;
   });
 
-  app.post("/v2/stamp-helpers/reveal", async (request) => {
+  app.post("/v2/stamp-helpers/reveal", helperCall, async (request) => {
     const body = revealStampHelperCheckNonceRequestSchema.parse(request.body);
     return services.stampService.revealCheckNonce(body);
   });
 
-  app.post("/v2/stamp-helpers/abort", async (request) => {
+  app.post("/v2/stamp-helpers/abort", helperCall, async (request) => {
     const body = abortStampHelperRequestSchema.parse(request.body);
     const aborted = await services.stampService.abortHelper(body);
     const event = {

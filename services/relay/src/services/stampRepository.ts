@@ -152,7 +152,7 @@ interface ClaimRow {
 
 interface HelperStatusRow {
   registration_id: string;
-  own_public_key: string;
+  own_public_key: string | null;
   own_check_nonce_revealed: boolean;
   pair_id: string | null;
   bundle_id: string | null;
@@ -160,6 +160,7 @@ interface HelperStatusRow {
   role: StampHelperRole | null;
   pair_state: "waiting" | "paired" | "confirmed" | null;
   hpke_encapsulation: string | null;
+  peer_joined: boolean;
   peer_public_key: string | null;
   peer_check_commitment: string | null;
   peer_check_nonce: string | null;
@@ -360,6 +361,7 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
            AND bundle.state IN ('proposed', 'pairing')
            AND bundle.protocol_version = ${PROTOCOL_VERSION}
            AND side.helper_registration_id IS NULL
+           AND side.joined_at IS NULL
            AND (
              (side.role = 'initiator' AND bundle.initiator_user_id = $5) OR
              (side.role = 'recipient' AND bundle.recipient_user_id = $5)
@@ -477,6 +479,9 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
            AND bundle.state IN ('proposed', 'pairing')
            AND bundle.protocol_version = ${PROTOCOL_VERSION}
            AND side.helper_registration_id IS NULL
+           -- A side keeps joined_at after the sweep deletes its helper's
+           -- registration, so it can never take a second helper.
+           AND side.joined_at IS NULL
          FOR UPDATE OF claim, registration, side`,
         [tokenHash, linkCodeHash, new Date(nowMs).toISOString()]
       );
@@ -576,17 +581,21 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
     nowMs: number
   ): Promise<StampHelperStatus | null> {
     // Everything about the partner (key, commitment, revealed nonce) is read
-    // from the partner's own registration row, which only ever gains values.
+    // from the partner's own registration row. Those values only ever appear,
+    // until the pair is confirmed or the bundle fails: then they are deleted
+    // (see wipePairKeys), and the state says why they are gone. "Joined" and
+    // "revealed" come from timestamps, which are kept, so they never go back.
     const result = await this.pool.query<HelperStatusRow>(
       `SELECT registration.id AS registration_id,
               registration.hpke_public_key AS own_public_key,
-              registration.check_nonce IS NOT NULL AS own_check_nonce_revealed,
+              registration.check_revealed_at IS NOT NULL AS own_check_nonce_revealed,
               pair.id AS pair_id,
               pair.bundle_id,
               pair.share_index,
               own.role,
               pair.state AS pair_state,
               pair.hpke_encapsulation,
+              peer.joined_at IS NOT NULL AS peer_joined,
               peer_registration.hpke_public_key AS peer_public_key,
               peer_registration.check_commitment AS peer_check_commitment,
               peer_registration.check_nonce AS peer_check_nonce,
@@ -617,7 +626,12 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
          ON peer_registration.id = peer.helper_registration_id
        WHERE registration.access_token_hash = $1
          AND registration.expires_at > $2
-         AND registration.check_commitment IS NOT NULL`,
+         -- Protocol v3 only: a v3 helper has a check commitment until it is
+         -- attached to a v3 bundle, which may then delete the commitment.
+         AND (
+           registration.check_commitment IS NOT NULL OR
+           bundle.protocol_version = ${PROTOCOL_VERSION}
+         )`,
       [tokenHash, new Date(nowMs).toISOString()]
     );
     return result.rows[0] ? mapHelperStatusRow(result.rows[0]) : null;
@@ -725,20 +739,27 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
              FROM stamp_helper_pairs pair
              JOIN stamp_bundles bundle ON bundle.id = pair.bundle_id
              WHERE pair.id = side.pair_id
-               AND pair.state IN ('paired', 'confirmed')
-               AND pair.hpke_encapsulation IS NOT NULL
                AND bundle.expires_at > $2
                AND bundle.state IN ('pairing', 'ready')
                AND bundle.protocol_version = ${PROTOCOL_VERSION}
-               -- Both helpers must have revealed their check nonces, so
-               -- both people could compare their check codes.
-               AND NOT EXISTS (
-                 SELECT 1
-                 FROM stamp_helper_sides pair_side
-                 LEFT JOIN stamp_helper_registrations pair_registration
-                   ON pair_registration.id = pair_side.helper_registration_id
-                 WHERE pair_side.pair_id = pair.id
-                   AND pair_registration.check_nonce IS NULL
+               AND (
+                 -- A repeated confirmation after both helpers confirmed.
+                 -- The pair's keys are deleted by then, so the checks
+                 -- below no longer apply; nothing changes.
+                 pair.state = 'confirmed' OR (
+                   pair.state = 'paired'
+                   AND pair.hpke_encapsulation IS NOT NULL
+                   -- Both helpers must have revealed their check nonces,
+                   -- so both people could compare their check codes.
+                   AND NOT EXISTS (
+                     SELECT 1
+                     FROM stamp_helper_sides pair_side
+                     LEFT JOIN stamp_helper_registrations pair_registration
+                       ON pair_registration.id = pair_side.helper_registration_id
+                     WHERE pair_side.pair_id = pair.id
+                       AND pair_registration.check_nonce IS NULL
+                   )
+                 )
                )
            )
          RETURNING side.pair_id`,
@@ -754,12 +775,21 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
         `UPDATE stamp_helper_pairs pair
          SET state = 'confirmed'
          WHERE pair.id = $1
+           AND pair.state = 'paired'
            AND 2 = (
              SELECT COUNT(*)
              FROM stamp_helper_sides side
              WHERE side.pair_id = pair.id
                AND side.confirmed_at IS NOT NULL
            )`,
+        [pairId]
+      );
+      // Both people saw matching codes and both phones hold their numbers,
+      // so the relay no longer needs this pair's key exchange. Same
+      // transaction: no one ever reads a confirmed pair that still has keys.
+      await wipePairKeys(
+        client,
+        "pair.id = $1 AND pair.state = 'confirmed'",
         [pairId]
       );
       await client.query(
@@ -803,6 +833,8 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
       // Bundle first, like confirmHelper: an abort and a confirmation of the
       // same bundle run one at a time, so the bundle ends either failed or
       // ready, never both.
+      // No check_commitment test here: a v3 bundle only ever takes v3
+      // helpers, and a stopped bundle has already deleted their commitments.
       const locked = await client.query<{
         id: string;
         state: StampBundleDescriptor["state"];
@@ -815,7 +847,6 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
          JOIN stamp_bundles bundle ON bundle.id = pair.bundle_id
          WHERE registration.access_token_hash = $1
            AND registration.expires_at > $2
-           AND registration.check_commitment IS NOT NULL
            AND bundle.protocol_version = ${PROTOCOL_VERSION}
          FOR UPDATE OF bundle`,
         [tokenHash, new Date(nowMs).toISOString()]
@@ -833,11 +864,15 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
       await client.query(
         `UPDATE stamp_bundles
          SET state = 'failed',
-             failed_reason = $2
+             failed_reason = $2,
+             finished_at = NOW()
          WHERE id = $1
            AND state IN ('proposed', 'pairing')`,
         [bundle.id, reason]
       );
+      // A stopped stamp is never used, so none of its key exchanges are
+      // needed. Every helper of it now reports "failed".
+      await wipePairKeys(client, "pair.bundle_id = $1", [bundle.id]);
       await client.query("COMMIT");
     } catch (error) {
       await client.query("ROLLBACK");
@@ -859,7 +894,8 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
         `UPDATE stamp_bundles
          SET state = 'consumed',
              consumed_message_id = $1,
-             consumed_at = NOW()
+             consumed_at = NOW(),
+             finished_at = NOW()
          WHERE id = $2
            AND conversation_id = $3
            AND initiator_user_id = $4
@@ -926,15 +962,30 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
     return result.rows.map(mapMessageRow);
   }
 
+  /**
+   * The recipient has the message, so the relay deletes it. Single use does
+   * not depend on this row: the bundle stays "consumed", and only a "ready"
+   * bundle accepts a message.
+   */
   async acknowledgeMessage(messageId: string, userId: string): Promise<boolean> {
-    const result = await this.pool.query(
-      `UPDATE stamp_messages
-       SET acknowledged_at = COALESCE(acknowledged_at, NOW())
+    const deleted = await this.pool.query(
+      `DELETE FROM stamp_messages
        WHERE id = $1 AND recipient_user_id = $2
        RETURNING id`,
       [messageId, userId]
     );
-    return Boolean(result.rowCount);
+    if (deleted.rowCount) {
+      return true;
+    }
+    // A repeated acknowledgement. The message is gone, but the bundle it used
+    // still names it.
+    const consumed = await this.pool.query(
+      `SELECT 1
+       FROM stamp_bundles
+       WHERE consumed_message_id = $1 AND recipient_user_id = $2`,
+      [messageId, userId]
+    );
+    return Boolean(consumed.rowCount);
   }
 
   private async insertPair(
@@ -974,6 +1025,61 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
     );
     return result.rows[0] ? mapBundleRow(result.rows[0]) : null;
   }
+}
+
+/**
+ * Deletes the key exchange of the pairs matched by `pairFilter` (a condition
+ * on `pair`): the HPKE encapsulation, both helpers' public keys, their check
+ * commitments and check nonces. Ids, roles, states and timestamps stay, so
+ * helpers can keep polling and repeat a confirmation. Call it only for pairs
+ * whose helpers will report "confirmed" or "failed" from now on: a helper
+ * phone treats a value that disappears in any other state as tampering.
+ * Returns how many pairs matched.
+ */
+export async function wipePairKeys(
+  client: Pool | PoolClient,
+  pairFilter: string,
+  values: unknown[]
+): Promise<number> {
+  const result = await client.query<{ pairs: number }>(
+    `WITH target AS (
+       SELECT pair.id
+       FROM stamp_helper_pairs pair
+       WHERE ${pairFilter}
+     ),
+     wiped_registrations AS (
+       UPDATE stamp_helper_registrations registration
+       SET hpke_public_key = NULL,
+           check_commitment = NULL,
+           check_nonce = NULL
+       FROM stamp_helper_sides side
+       WHERE side.pair_id IN (SELECT id FROM target)
+         AND side.helper_registration_id = registration.id
+         AND (
+           registration.hpke_public_key IS NOT NULL OR
+           registration.check_commitment IS NOT NULL OR
+           registration.check_nonce IS NOT NULL
+         )
+       RETURNING registration.id
+     ),
+     wiped_sides AS (
+       UPDATE stamp_helper_sides side
+       SET hpke_public_key = NULL
+       WHERE side.pair_id IN (SELECT id FROM target)
+         AND side.hpke_public_key IS NOT NULL
+       RETURNING side.pair_id
+     ),
+     wiped_pairs AS (
+       UPDATE stamp_helper_pairs pair
+       SET hpke_encapsulation = NULL
+       WHERE pair.id IN (SELECT id FROM target)
+         AND pair.hpke_encapsulation IS NOT NULL
+       RETURNING pair.id
+     )
+     SELECT COUNT(*)::INTEGER AS pairs FROM target`,
+    values
+  );
+  return result.rows[0]?.pairs ?? 0;
 }
 
 async function lockBundleForHelper(
@@ -1030,7 +1136,9 @@ function mapStoredClaimRow(
 
 function mapHelperStatusRow(row: HelperStatusRow): StampHelperStatus {
   const attached = row.pair_id !== null;
-  const hasPeer = row.peer_public_key !== null;
+  // Not the peer's key: that is deleted once the pair is confirmed, and a
+  // confirmed pair must keep reporting "confirmed", never "waiting".
+  const hasPeer = row.peer_joined;
   const state: StampHelperStatus["state"] = !attached
     ? row.has_pending_claim
       ? "waiting_for_code"

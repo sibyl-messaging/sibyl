@@ -44,6 +44,9 @@ const ALICE_AUTH: AuthContext = {
 interface MemoryRegistration extends RegisterStampHelperRecord {
   attached: boolean;
   checkNonce: string | null;
+  revealed: boolean;
+  /** Key, commitment and nonce deleted, as wipePairKeys does. */
+  wiped: boolean;
 }
 
 interface MemorySide {
@@ -83,7 +86,8 @@ class MemoryStampRepository implements StampRelayRepository {
   readonly claims = new Map<string, MemoryClaim>();
   readonly pairs = new Map<string, MemoryPair>();
   readonly messages = new Map<string, SignedStampCiphertextMessage>();
-  readonly acknowledged = new Set<string>();
+  /** Bundle id to the message that consumed it; kept after the message. */
+  readonly consumedBy = new Map<string, SignedStampCiphertextMessage>();
 
   constructor(private readonly nowMs: number) {}
 
@@ -174,7 +178,9 @@ class MemoryStampRepository implements StampRelayRepository {
     this.registrations.set(input.registrationId, {
       ...input,
       attached: false,
-      checkNonce: null
+      checkNonce: null,
+      revealed: false,
+      wiped: false
     });
   }
 
@@ -282,7 +288,7 @@ class MemoryStampRepository implements StampRelayRepository {
     nowMs: number
   ): Promise<StoredStampHelperCheckCommitment | null> {
     const access = this.findRegistration(tokenHash);
-    if (!access || access.registration.expiresAtMs <= nowMs) {
+    if (!access || access.registration.expiresAtMs <= nowMs || access.registration.wiped) {
       return null;
     }
     return {
@@ -321,38 +327,42 @@ class MemoryStampRepository implements StampRelayRepository {
       !access.pair.hpkeEncapsulation || access.registration.expiresAtMs <= nowMs ||
       this.bundles.get(access.pair.bundleId)!.state !== "pairing" ||
       this.expiresAt(access.pair.bundleId) <= nowMs ||
+      access.registration.wiped ||
       (access.registration.checkNonce !== null &&
         access.registration.checkNonce !== checkNonce)
     ) {
       return null;
     }
     access.registration.checkNonce = checkNonce;
+    access.registration.revealed = true;
     return this.status(access.registration, access.pair, access.side);
   }
 
   async confirmHelper(tokenHash: string, nowMs: number): Promise<StampHelperStatus | null> {
     const access = this.findRegistration(tokenHash);
-    if (
-      !access?.pair || !access.side || access.pair.state === "waiting" ||
-      !access.pair.hpkeEncapsulation || access.registration.expiresAtMs <= nowMs
-    ) {
+    if (!access?.pair || !access.side || access.registration.expiresAtMs <= nowMs) {
       return null;
     }
     const bundle = this.bundles.get(access.pair.bundleId)!;
+    if (bundle.state !== "pairing" && bundle.state !== "ready") {
+      return null;
+    }
+    // A repeat after both confirmed: the keys are gone, nothing changes.
+    if (access.pair.state === "confirmed") {
+      return this.status(access.registration, access.pair, access.side);
+    }
     const bothRevealed = Object.values(access.pair.sides).every((side) =>
       side.registrationId
         ? this.registrations.get(side.registrationId)!.checkNonce !== null
         : false
     );
-    if (
-      !bothRevealed ||
-      (bundle.state !== "pairing" && bundle.state !== "ready")
-    ) {
+    if (access.pair.state !== "paired" || !access.pair.hpkeEncapsulation || !bothRevealed) {
       return null;
     }
     access.side.confirmed = true;
     if (access.pair.sides.initiator.confirmed && access.pair.sides.recipient.confirmed) {
       access.pair.state = "confirmed";
+      this.wipe(access.pair);
     }
     const bundlePairs = [...this.pairs.values()].filter(
       (pair) => pair.bundleId === bundle.bundleId
@@ -382,6 +392,9 @@ class MemoryStampRepository implements StampRelayRepository {
     } else if (bundle.state !== "failed") {
       return null;
     }
+    for (const pair of this.pairs.values()) {
+      if (pair.bundleId === bundle.bundleId) this.wipe(pair);
+    }
     return this.status(access.registration, access.pair, access.side);
   }
 
@@ -400,22 +413,37 @@ class MemoryStampRepository implements StampRelayRepository {
     }
     this.bundles.set(bundle.bundleId, { ...bundle, state: "consumed" });
     this.messages.set(message.messageId, message);
+    this.consumedBy.set(bundle.bundleId, message);
     return true;
   }
 
   async getPendingMessages(userId: string): Promise<SignedStampCiphertextMessage[]> {
     return [...this.messages.values()].filter(
-      (message) => message.recipientUserId === userId && !this.acknowledged.has(message.messageId)
+      (message) => message.recipientUserId === userId
     );
   }
 
   async acknowledgeMessage(messageId: string, userId: string): Promise<boolean> {
     const message = this.messages.get(messageId);
-    if (!message || message.recipientUserId !== userId) {
-      return false;
+    if (message && message.recipientUserId === userId) {
+      this.messages.delete(messageId);
+      return true;
     }
-    this.acknowledged.add(messageId);
-    return true;
+    // A repeat: the message is gone but its bundle still names it.
+    return [...this.consumedBy.values()].some(
+      (consumed) => consumed.messageId === messageId && consumed.recipientUserId === userId
+    );
+  }
+
+  private wipe(pair: MemoryPair): void {
+    pair.hpkeEncapsulation = null;
+    for (const side of Object.values(pair.sides)) {
+      if (side.registrationId) {
+        const registration = this.registrations.get(side.registrationId)!;
+        registration.wiped = true;
+        registration.checkNonce = null;
+      }
+    }
   }
 
   private findRegistration(tokenHash: string): {
@@ -458,12 +486,12 @@ class MemoryStampRepository implements StampRelayRepository {
         shareIndex: null,
         role: null,
         shareContext: null,
-        ownHpkePublicKey: registration.hpkePublicKey,
+        ownHpkePublicKey: registration.wiped ? null : registration.hpkePublicKey,
         peerHpkePublicKey: null,
         hpkeEncapsulation: null,
         peerCheckCommitment: null,
         peerCheckNonce: null,
-        ownCheckNonceRevealed: registration.checkNonce !== null,
+        ownCheckNonceRevealed: registration.revealed,
         ownConfirmed: false,
         peerConfirmed: false,
         expiresAtMs: registration.expiresAtMs
@@ -498,12 +526,16 @@ class MemoryStampRepository implements StampRelayRepository {
         shareCount: bundle.shareCount,
         bundleSequence: bundle.bundleSequence
       },
-      ownHpkePublicKey: registration.hpkePublicKey,
-      peerHpkePublicKey: peerRegistration?.hpkePublicKey ?? null,
+      ownHpkePublicKey: registration.wiped ? null : registration.hpkePublicKey,
+      peerHpkePublicKey: peerRegistration && !peerRegistration.wiped
+        ? peerRegistration.hpkePublicKey
+        : null,
       hpkeEncapsulation: pair.hpkeEncapsulation,
-      peerCheckCommitment: peerRegistration?.checkCommitment ?? null,
+      peerCheckCommitment: peerRegistration && !peerRegistration.wiped
+        ? peerRegistration.checkCommitment
+        : null,
       peerCheckNonce: peerRegistration?.checkNonce ?? null,
-      ownCheckNonceRevealed: registration.checkNonce !== null,
+      ownCheckNonceRevealed: registration.revealed,
       ownConfirmed: side.confirmed,
       peerConfirmed: peer.confirmed,
       expiresAtMs: Math.min(registration.expiresAtMs, this.expiresAt(pair.bundleId))
@@ -1174,6 +1206,50 @@ describe("real helper phones through the relay", () => {
     }
   });
 
+  it("keeps both phones on their code after the relay deletes the pair's keys", async () => {
+    const { service } = createHarness();
+    const created = await createTwoPartBundle(service);
+    const alice = await attachPhone(service, created.initiatorSlots[0]!, "alice", "555555");
+    const bob = await attachPhone(service, created.recipientSlots[0]!, "bob", "666666");
+    const [aliceCode, bobCode] = await runUntilCodes(service, [alice, bob]);
+    expect(alice.pairing.checkTypedCode(bobCode!).result).toBe("match");
+    expect(bob.pairing.checkTypedCode(aliceCode!).result).toBe("match");
+
+    await service.confirmHelper({ registrationToken: alice.registrationToken });
+    // One confirmation is not enough: the other phone may still need the keys.
+    await expect(
+      service.getHelperStatus({ registrationToken: bob.registrationToken })
+    ).resolves.toMatchObject({ state: "paired", peerHpkePublicKey: expect.any(String) });
+
+    await service.confirmHelper({ registrationToken: bob.registrationToken });
+    for (const phone of [alice, bob]) {
+      const status = await service.getHelperStatus({
+        registrationToken: phone.registrationToken
+      });
+      expect(status).toMatchObject({
+        state: "confirmed",
+        pairId: created.initiatorSlots[0]!.pairId,
+        bundleId: created.descriptor.bundleId,
+        shareIndex: 0,
+        ownHpkePublicKey: null,
+        peerHpkePublicKey: null,
+        hpkeEncapsulation: null,
+        peerCheckCommitment: null,
+        peerCheckNonce: null,
+        ownCheckNonceRevealed: true,
+        ownConfirmed: true,
+        peerConfirmed: true
+      });
+      expect(status.role).not.toBeNull();
+      expect(status.shareContext).not.toBeNull();
+      expect((await phone.pairing.observe(status, NOW_MS)).type).toBe("compare_codes");
+      // A confirmation sent again (a lost response, a double tap) still works.
+      await expect(
+        service.confirmHelper({ registrationToken: phone.registrationToken })
+      ).resolves.toMatchObject({ helper: { state: "confirmed", ownConfirmed: true } });
+    }
+  });
+
   it("stops the partner phone after a code mismatch abort", async () => {
     const { service } = createHarness();
     const created = await createTwoPartBundle(service);
@@ -1231,5 +1307,34 @@ describe("atomic ciphertext acceptance", () => {
     expect(await service.getPendingMessages("bob")).toEqual([message]);
     await service.acknowledgeMessage(message.messageId, "bob");
     expect(await service.getPendingMessages("bob")).toEqual([]);
+  });
+
+  it("deletes an acknowledged message, accepts the acknowledgement again, and keeps the stamp used", async () => {
+    const { service, repository, created } = await prepareReadyBundle();
+    const privateKey = new Uint8Array(32).fill(11);
+    const signingPublicKey = Buffer.from(ed25519.getPublicKey(privateKey)).toString("base64");
+    const message = signedMessage(created.descriptor.bundleId, "message_ack_001", privateKey);
+    await service.acceptMessage(message, ALICE_AUTH, signingPublicKey);
+
+    await service.acknowledgeMessage(message.messageId, "bob");
+    expect(repository.messages.has(message.messageId)).toBe(false);
+    await expect(service.acknowledgeMessage(message.messageId, "bob")).resolves.toBeUndefined();
+    await expect(
+      service.acknowledgeMessage(message.messageId, "alice")
+    ).rejects.toMatchObject({ statusCode: 404 });
+    await expect(
+      service.acknowledgeMessage("message_never_sent", "bob")
+    ).rejects.toMatchObject({ statusCode: 404 });
+
+    // Single use lives on the bundle, not on the message row.
+    for (const messageId of [message.messageId, "message_ack_002"]) {
+      await expect(
+        service.acceptMessage(
+          signedMessage(created.descriptor.bundleId, messageId, privateKey),
+          ALICE_AUTH,
+          signingPublicKey
+        )
+      ).rejects.toMatchObject({ statusCode: 409 });
+    }
   });
 });
