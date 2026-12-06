@@ -39,6 +39,8 @@ Anyone can run the same check:
 node scripts/check-helper-deploy.mjs https://sibyl-helper.vercel.app/ --attest
 ```
 
+The `--attest` check needs a current GitHub CLI. Versions from 2025 fail with "public good verifier is not available" because they cannot read sigstore's current trust root.
+
 Limits: this makes a swapped page visible after the fact; it does not prevent one. A server that shows the attested page to the monitor and a different page to one chosen person is not caught. GitHub also pauses scheduled workflows in repositories with no activity for 60 days.
 
 ## Develop

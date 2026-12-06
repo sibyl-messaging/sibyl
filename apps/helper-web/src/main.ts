@@ -1,8 +1,11 @@
 import "./style.css";
+import paperRules from "./paper-rules.json";
 
 // Borrowed phones use their own page at a separate address, with a strict
 // Content-Security-Policy and nothing else on it (apps/stamp-helper).
 const HELPER_URL = (import.meta.env.VITE_HELPER_URL || "https://sibyl-helper.vercel.app").replace(/\/$/, "");
+// What people type on a borrowed phone. The printed wheel shows the same.
+const HELPER_HOST = new URL(HELPER_URL).host;
 const relayUrl = (import.meta.env.VITE_RELAY_URL || window.location.origin).replace(/\/$/, "");
 const appElement = document.querySelector<HTMLDivElement>("#app");
 
@@ -73,6 +76,7 @@ function renderGettingStarted(): void {
           <a class="secondary-button button-link" href="/printouts/paper-cipher-wheel-a4.pdf" target="_blank" rel="noopener">Open A4 PDF</a>
         </div>
         <p class="print-warning"><strong>Print at 100% or Actual Size.</strong> Turn off “Fit to Page.” The line on page 1 must measure exactly 100 mm.</p>
+        <p>Page 1 is the wheel, page 2 shows how to use it, and page 3 has the rules.</p>
       </section>
 
       <section class="explain-section" aria-labelledby="build-title">
@@ -109,8 +113,18 @@ function renderGettingStarted(): void {
           <li>paper and a pen</li>
           <li>at least two different borrowed phones</li>
           <li>a bag or another room to put their main phone in</li>
+          <li>a way to call each other that does not use either main phone, such as a landline or a friend’s phone</li>
         </ul>
         <p>Both people should be available at the same time while making the paper stamps.</p>
+      </section>
+
+      <section class="explain-section" aria-labelledby="rules-title">
+        <p class="section-number">5</p>
+        <h2 id="rules-title">Follow the rules</h2>
+        <p>Both people follow every rule, every time. They are also on page 3 of the PDF.</p>
+        <ol class="plain-steps rules-list">
+          ${paperRules.rules.map((rule) => `<li>${formatRule(rule)}</li>`).join("")}
+        </ol>
       </section>
 
       <a class="primary-button button-link about-back" href="?mode=choose-phone">Continue to phone setup</a>
@@ -146,6 +160,13 @@ function renderAbout(): void {
         <p>So spyware that only watches a main phone sees nothing it can read. To read the message, an attacker would also need every paper part from one side, or control of every borrowed phone used on that side.</p>
       </section>
 
+      <section class="explain-section" aria-labelledby="check-title">
+        <h2 id="check-title">How Sibyl catches a swapped phone</h2>
+        <p>A hacked main phone, or a dishonest server, could try to link your borrowed phone to an attacker’s phone instead of your friend’s. The attacker would then get the same numbers you copy.</p>
+        <p>So before any numbers appear, each borrowed phone shows a six-digit check code. You and your friend read your codes to each other on a call from a phone that is not your main phone. If anyone swapped a phone, the codes do not match and the whole stamp stops.</p>
+        <p>An attacker gets one guess per part. With two parts, the chance of getting past both codes is about one in a trillion.</p>
+      </section>
+
       <section class="explain-section" aria-labelledby="reuse-title">
         <h2 id="reuse-title">Why cross out each stamp?</h2>
         <p>One complete paper stamp protects one message of up to 26 letters. Reusing the same numbers can reveal patterns between messages, so both people cross out the stamp after using it.</p>
@@ -153,10 +174,11 @@ function renderAbout(): void {
 
       <section class="explain-section limits-section" aria-labelledby="limits-title">
         <h2 id="limits-title">What Sibyl does not protect</h2>
-        <p>Sibyl protects the readable content, not everything around it. The server can still see which accounts exchanged data and when. It could also block a message, or change its letters without either of you noticing.</p>
-        <p><strong>Sibyl does not yet protect against spyware that takes full control of a main phone while stamps are being made.</strong> That phone could secretly link your borrowed phones to an attacker’s phones instead of your friend’s, so the attacker gets the same numbers you copy. This is the most important open problem.</p>
+        <p>Sibyl protects the readable content, not everything around it. The server can still see which accounts exchanged data and when, and it could block or delay a message. It cannot change a message without your friend’s phone noticing. It deletes each part’s setup data as soon as both borrowed phones finish, and each message once it is delivered.</p>
+        <p><strong>The check code only protects you if you compare every code, on a call that does not go through either main phone.</strong> It cannot catch a borrowed phone that is itself hacked. That is why each part uses a different borrowed phone.</p>
+        <p>The borrowed-phone page has its own address, ${escapeHtml(HELPER_HOST)}, and anyone can check that it matches the published source. A public check runs every hour, but it would not catch a page swapped for just one person.</p>
         <p>A hacked main phone can also use its camera and microphone. Keep it out of sight whenever stamp numbers or the real message are visible.</p>
-        <p>If someone watches the paper, gets every paper part from one side, controls every borrowed phone used on that side, or you type the real message into a phone, the message is no longer protected.</p>
+        <p>If someone watches the paper, gets every paper part from one side, controls every borrowed phone used on that side, or you skip a check code or type the real message into a phone, the message is no longer protected.</p>
         <p class="prototype-note">Sibyl is an experimental prototype. It has not been independently security-audited.</p>
       </section>
 
@@ -171,6 +193,10 @@ function pageShell(content: string): string {
     ${content}
     <footer>You can’t hack paper.</footer>
   </main>`;
+}
+
+function formatRule(rule: string): string {
+  return escapeHtml(rule).replace("{address}", `<strong>${escapeHtml(HELPER_HOST)}</strong>`);
 }
 
 function escapeHtml(value: string): string {

@@ -22,4 +22,4 @@ npm run --workspace @sibyl/helper-web dev
 
 The Vite server proxies `/v1`, `/v2`, and `/health` to the local relay. In production, set `VITE_RELAY_URL` on this app and set the same app origin in the relay's `HELPER_WEB_ORIGIN`. Multiple allowed origins may be comma-separated.
 
-Read the repository [security policy](../../SECURITY.md), [Protocol v2 specification](../../docs/protocol-v2.md) (superseded by v3; a v3 document is coming), and [threat model](../../docs/threat-model.md) before changing the security flow.
+Read the repository [security policy](../../SECURITY.md), [Protocol v3 specification](../../docs/protocol-v3.md), and [threat model](../../docs/threat-model.md) before changing the security flow.

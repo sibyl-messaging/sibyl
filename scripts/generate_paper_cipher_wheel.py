@@ -1,14 +1,26 @@
 #!/usr/bin/env python3
-"""Generate exact-scale printable paper cipher wheel prototypes.
+"""Generate the exact-scale printable Sibyl paper wheel.
 
 The wheel performs C = (P + K) mod 26, where A=0 and Z=25.
 It is a physical lookup aid only; it does not generate or distribute keys.
+
+The PDFs carry the borrowed-phone address and the paper rules, so the address
+is a required argument:
+
+    python3 scripts/generate_paper_cipher_wheel.py --helper-url https://sibyl-helper.vercel.app
+
+Output is byte-identical for the same inputs and the reportlab version pinned
+in scripts/requirements-printouts.txt. CI rebuilds the PDFs and fails if they
+differ from the committed ones.
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import math
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, LETTER, landscape
@@ -23,6 +35,28 @@ LIGHT = colors.HexColor("#D8D8D8")
 PALE = colors.HexColor("#F3F3F3")
 ACCENT = colors.HexColor("#1769AA")
 ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+ROOT = Path(__file__).resolve().parents[1]
+RULES_PATH = ROOT / "apps" / "helper-web" / "src" / "paper-rules.json"
+DEFAULT_OUT_DIR = ROOT / "apps" / "helper-web" / "public" / "printouts"
+
+
+def helper_host(url: str) -> str:
+    """The address people type: the host only, since browsers add https."""
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname or parts.path not in ("", "/") or parts.query or parts.fragment:
+        raise SystemExit(f"--helper-url must be a plain https origin, got {url!r}")
+    return parts.hostname
+
+
+def load_rules(host: str) -> list[str]:
+    rules = json.loads(RULES_PATH.read_text(encoding="utf-8"))["rules"]
+    return [rule.replace("{address}", host) for rule in rules]
+
+
+def assert_fits(text: str, font: str, size: float, max_width: float) -> None:
+    width = stringWidth(text, font, size)
+    if width > max_width:
+        raise SystemExit(f"Text does not fit ({width:.0f} > {max_width:.0f} pt): {text!r}")
 
 
 def mm(value: float) -> float:
@@ -91,12 +125,12 @@ def draw_base(canvas: Canvas, cx: float, cy: float) -> None:
         centered_text(canvas, letter, lx, ly - 4.0, "Helvetica-Bold", 12.5, INK)
 
     centered_text(canvas, "KEY NUMBER", cx, cy + mm(35), "Helvetica-Bold", 8, MID)
-    centered_text(canvas, "OUTER LETTER = ENCRYPTED", cx, cy + mm(28), "Helvetica-Bold", 8.5, INK)
+    centered_text(canvas, "OUTER LETTER = ENCODED", cx, cy + mm(28), "Helvetica-Bold", 8.5, INK)
     centered_text(canvas, "BASE", cx, cy - mm(28), "Helvetica-Bold", 8, MID)
     draw_hole(canvas, cx, cy)
 
 
-def draw_rotor(canvas: Canvas, cx: float, cy: float) -> None:
+def draw_rotor(canvas: Canvas, cx: float, cy: float, host: str) -> None:
     radius = mm(49)
     canvas.saveState()
     canvas.setFillColor(colors.white)
@@ -134,10 +168,14 @@ def draw_rotor(canvas: Canvas, cx: float, cy: float) -> None:
         lx, ly = polar(cx, cy, letter_radius, i)
         centered_text(canvas, letter, lx, ly - 4.2, "Helvetica-Bold", 12.5, INK)
 
-    centered_text(canvas, "INNER LETTER = PAPER TEXT", cx, cy + mm(18), "Helvetica-Bold", 7.5, INK)
+    centered_text(canvas, "INNER LETTER = REAL MESSAGE", cx, cy + mm(18), "Helvetica-Bold", 7.5, INK)
     centered_text(canvas, "TURN THE BLUE KEY ARROW", cx, cy + mm(11), "Helvetica-Bold", 7.2, MID)
     centered_text(canvas, "TO THE NEXT STAMP NUMBER", cx, cy + mm(5), "Helvetica-Bold", 7.2, MID)
-    centered_text(canvas, "ROTATING WHEEL", cx, cy - mm(17), "Helvetica-Bold", 7.2, MID)
+    # The one address borrowed phones may open, on the part people keep.
+    # Below the center the free disc is about 31 mm across at this height.
+    assert_fits(host, "Helvetica-Bold", 7.6, mm(40))
+    centered_text(canvas, "BORROWED PHONES OPEN ONLY", cx, cy - mm(14), "Helvetica-Bold", 5.8, MID)
+    centered_text(canvas, host, cx, cy - mm(20), "Helvetica-Bold", 7.6, ACCENT)
     draw_hole(canvas, cx, cy)
 
 
@@ -153,11 +191,11 @@ def draw_scale(canvas: Canvas, x: float, y: float) -> None:
     canvas.restoreState()
 
 
-def draw_page_one(canvas: Canvas, page_size: tuple[float, float]) -> None:
+def draw_page_one(canvas: Canvas, page_size: tuple[float, float], host: str) -> None:
     width, height = landscape(page_size)
     canvas.setPageSize((width, height))
 
-    centered_text(canvas, "PAPER CIPHER WHEEL - REAL PRINT TEMPLATE", width / 2, height - mm(12), "Helvetica-Bold", 15)
+    centered_text(canvas, "SIBYL PAPER WHEEL", width / 2, height - mm(12), "Helvetica-Bold", 15)
     centered_text(
         canvas,
         "Print at 100% / Actual Size. Do not use Fit to Page.",
@@ -171,7 +209,7 @@ def draw_page_one(canvas: Canvas, page_size: tuple[float, float]) -> None:
     rotor_cx = width - mm(58)
     cy = height / 2 - mm(2)
     draw_base(canvas, base_cx, cy)
-    draw_rotor(canvas, rotor_cx, cy)
+    draw_rotor(canvas, rotor_cx, cy, host)
 
     canvas.setStrokeColor(INK)
     canvas.setLineWidth(0.6)
@@ -194,13 +232,13 @@ def draw_page_one(canvas: Canvas, page_size: tuple[float, float]) -> None:
     canvas.showPage()
 
 
-def wrap_lines(text: str, max_chars: int) -> list[str]:
+def wrap_to_width(text: str, font: str, size: float, max_width: float) -> list[str]:
     words = text.split()
     lines: list[str] = []
     current = ""
     for word in words:
         candidate = word if not current else f"{current} {word}"
-        if len(candidate) <= max_chars:
+        if stringWidth(candidate, font, size) <= max_width:
             current = candidate
         else:
             lines.append(current)
@@ -208,6 +246,9 @@ def wrap_lines(text: str, max_chars: int) -> list[str]:
     if current:
         lines.append(current)
     return lines
+
+
+INSTRUCTION_LINE_GAP = mm(5.3)
 
 
 def draw_instruction_box(
@@ -219,6 +260,10 @@ def draw_instruction_box(
     title: str,
     lines: list[str],
 ) -> None:
+    for line in lines:
+        assert_fits(line, "Helvetica", 8.2, width - mm(8))
+    if mm(17) + (len(lines) - 1) * INSTRUCTION_LINE_GAP > height - mm(3):
+        raise SystemExit(f"Too many lines for the box {title!r}")
     canvas.saveState()
     canvas.setStrokeColor(INK)
     canvas.setLineWidth(0.7)
@@ -232,7 +277,7 @@ def draw_instruction_box(
     ty = y + height - mm(17)
     for line in lines:
         canvas.drawString(x + mm(4), ty, line)
-        ty -= mm(5.3)
+        ty -= INSTRUCTION_LINE_GAP
     canvas.restoreState()
 
 
@@ -243,17 +288,24 @@ def draw_stamp_strip(
     width: float,
     label: str,
     values: list[str] | None = None,
+    label_width: float = mm(22),
 ) -> None:
-    label_width = mm(22)
     cell_width = (width - label_width) / 26
     cell_height = mm(10)
     canvas.saveState()
     canvas.setStrokeColor(INK)
     canvas.setLineWidth(0.45)
     canvas.rect(x, y, label_width, cell_height, stroke=1, fill=0)
-    canvas.setFillColor(INK)
-    canvas.setFont("Helvetica-Bold", 7)
-    canvas.drawCentredString(x + label_width / 2, y + mm(3.5), label)
+    if label:
+        canvas.setFillColor(INK)
+        canvas.setFont("Helvetica-Bold", 7)
+        canvas.drawCentredString(x + label_width / 2, y + mm(3.5), label)
+    else:
+        # A blank line: the person writes the stamp name and part number.
+        canvas.setFillColor(MID)
+        canvas.setFont("Helvetica", 4.8)
+        canvas.drawString(x + mm(1.5), y + mm(7.2), "STAMP")
+        canvas.drawString(x + label_width - mm(9), y + mm(7.2), "PART")
     for i in range(26):
         cell_x = x + label_width + i * cell_width
         canvas.rect(cell_x, y, cell_width, cell_height, stroke=1, fill=0)
@@ -274,25 +326,33 @@ def draw_page_two(canvas: Canvas, page_size: tuple[float, float]) -> None:
     usable = width - 2 * margin
 
     centered_text(canvas, "USE THE WHEEL", width / 2, height - mm(13), "Helvetica-Bold", 15)
-    centered_text(canvas, "Plaintext stays on paper. Only encrypted letters go into the phone.", width / 2, height - mm(21), "Helvetica", 9)
+    centered_text(
+        canvas,
+        "The real message stays on paper. Only encoded letters go into a phone.",
+        width / 2,
+        height - mm(21),
+        "Helvetica",
+        9,
+    )
 
     box_gap = mm(6)
     box_width = (usable - box_gap) / 2
-    box_height = mm(47)
-    top_y = height - mm(74)
+    box_height = mm(47) + INSTRUCTION_LINE_GAP
+    top_y = height - mm(27) - box_height
     draw_instruction_box(
         canvas,
         margin,
         top_y,
         box_width,
         box_height,
-        "SEND - paper text to encrypted text",
+        "SEND: real message to encoded letters",
         [
-            "1. Use the next unused number on your stamp strip.",
-            "2. Turn the blue KEY arrow to that number.",
-            "3. Find your paper letter on the INNER wheel.",
-            "4. Copy the matching OUTER letter to the phone.",
-            "5. Cross out that stamp number. Repeat.",
+            "1. Write the real message on paper, 24 letters at most. End it with XX.",
+            "2. Turn the blue KEY arrow to the first number of Part 1.",
+            "3. Find the letter on the INNER wheel. Write the OUTER letter below it.",
+            "4. Do the next letter with the next number, to the end.",
+            "5. Encode that result again with Part 2, and with every other part.",
+            "6. Type only the last row of letters into your main phone.",
         ],
     )
     draw_instruction_box(
@@ -301,65 +361,155 @@ def draw_page_two(canvas: Canvas, page_size: tuple[float, float]) -> None:
         top_y,
         box_width,
         box_height,
-        "READ - encrypted text to paper text",
+        "READ: encoded letters to real message",
         [
-            "1. Use Bob's matching unused stamp number.",
-            "2. Turn the blue KEY arrow to that number.",
-            "3. Find the received letter on the OUTER ring.",
-            "4. Copy the matching INNER letter onto paper.",
-            "5. Cross out that stamp number. Repeat.",
+            "1. Copy the letters from your main phone onto paper.",
+            "2. Put your main phone out of sight before you decode.",
+            "3. Turn the blue KEY arrow to the first number of Part 1.",
+            "4. Find the letter on the OUTER ring. Write the INNER letter below it.",
+            "5. Do every letter, then decode that result with every other part.",
+            "6. The message ends at XX. Any letters after it are filler.",
         ],
     )
 
     test_y = top_y - mm(25)
     canvas.setFillColor(INK)
     canvas.setFont("Helvetica-Bold", 9)
-    canvas.drawString(margin, test_y + mm(15), "TRY IT - HI must become KJ")
+    canvas.drawString(margin, test_y + mm(13), "TRY IT: HI must become KJ")
     sample = ["03", "01", "20", "04", "17"] + [""] * 21
     draw_stamp_strip(canvas, margin, test_y, usable, "TEST", sample)
     canvas.setFont("Helvetica", 8)
-    canvas.drawString(margin, test_y - mm(4), "First try: paper H I      key 03 01      encrypted result K J")
-    canvas.drawString(margin, test_y - mm(9), "Longer check: paper H E L L O      key 03 01 20 04 17      result K F F P F")
+    canvas.drawString(margin, test_y - mm(4), "First try: real H I      key 03 01      encoded K J")
+    canvas.drawString(margin, test_y - mm(9), "Longer check: real H E L L O      key 03 01 20 04 17      encoded K F F P F")
 
-    strips_top = test_y - mm(27)
+    strips_top = test_y - mm(30)
     canvas.setFont("Helvetica-Bold", 9)
-    canvas.drawString(margin, strips_top + mm(13), "BLANK 26-NUMBER STAMP STRIPS - numbers must be 00 through 25")
+    canvas.drawString(
+        margin,
+        strips_top + mm(13),
+        "COPY EACH PART HERE. Write the stamp name and part number first. Numbers run from 00 to 25.",
+    )
     for row in range(5):
-        draw_stamp_strip(canvas, margin, strips_top - row * mm(13), usable, f"STAMP {row + 1}")
+        draw_stamp_strip(canvas, margin, strips_top - row * mm(13), usable, "", label_width=mm(40))
 
-    rule_y = mm(12)
     canvas.setFillColor(INK)
-    canvas.setFont("Helvetica-Bold", 8)
-    canvas.drawString(margin, rule_y + mm(10), "NON-NEGOTIABLE SECURITY RULES")
     canvas.setFont("Helvetica", 7.4)
-    rules = [
-        "A stamp must be truly random, Alice and Bob must hold matching copies, and every number may be used only once.",
-        "For 2-10 stamps, run the whole message through the wheel once per stamp. Bob reverses each pass on paper.",
-        "This wheel only performs the letter math. It does not safely create, share, authenticate, or store the stamps.",
+    footer = [
+        "The math: encode = (letter + number) mod 26, decode = (letter - number) mod 26, with A = 00 and Z = 25.",
+        "The wheel only does the letter math. The numbers come from your borrowed phones. Read the rules on page 3 first.",
     ]
-    for i, rule in enumerate(rules):
-        canvas.drawString(margin, rule_y + mm(5) - i * mm(4.3), f"- {rule}")
+    for i, line in enumerate(footer):
+        assert_fits(line, "Helvetica", 7.4, usable)
+        canvas.drawString(margin, mm(16) - i * mm(4.3), line)
 
     canvas.showPage()
 
 
-def build_pdf(output_path: Path, page_size: tuple[float, float]) -> None:
+def draw_page_three(canvas: Canvas, page_size: tuple[float, float], host: str, rules: list[str]) -> None:
+    width, height = landscape(page_size)
+    canvas.setPageSize((width, height))
+    margin = mm(16)
+    usable = width - 2 * margin
+
+    centered_text(canvas, "THE RULES", width / 2, height - mm(13), "Helvetica-Bold", 15)
+    centered_text(
+        canvas,
+        "Both people follow every rule, every time. Keep this page with your wheel.",
+        width / 2,
+        height - mm(21),
+        "Helvetica",
+        9,
+    )
+
+    box_width = mm(190)
+    box_height = mm(30)
+    box_x = (width - box_width) / 2
+    box_y = height - mm(29) - box_height
+    assert_fits(host, "Helvetica-Bold", 24, box_width - mm(10))
+    canvas.saveState()
+    canvas.setStrokeColor(ACCENT)
+    canvas.setLineWidth(1.2)
+    canvas.roundRect(box_x, box_y, box_width, box_height, mm(3), stroke=1, fill=0)
+    canvas.restoreState()
+    centered_text(
+        canvas,
+        "ON EVERY BORROWED PHONE, TYPE THIS ADDRESS YOURSELF",
+        width / 2,
+        box_y + box_height - mm(7),
+        "Helvetica-Bold",
+        8,
+        MID,
+    )
+    centered_text(canvas, host, width / 2, box_y + mm(10.5), "Helvetica-Bold", 24, ACCENT)
+    centered_text(
+        canvas,
+        "Never get there from a link, a message, or a QR code.",
+        width / 2,
+        box_y + mm(4),
+        "Helvetica",
+        8,
+    )
+
+    number_width = mm(9)
+    text_width = usable - number_width
+    y = box_y - mm(13)
+    for index, rule in enumerate(rules, start=1):
+        lines = wrap_to_width(rule, "Helvetica", 12, text_width)
+        canvas.setFillColor(ACCENT)
+        canvas.setFont("Helvetica-Bold", 13)
+        canvas.drawString(margin, y, str(index))
+        canvas.setFillColor(INK)
+        canvas.setFont("Helvetica", 12)
+        for line in lines:
+            canvas.drawString(margin + number_width, y, line)
+            y -= mm(6.2)
+        y -= mm(4.4)
+    if y < mm(20):
+        raise SystemExit("The rules do not fit on page 3")
+
+    centered_text(
+        canvas,
+        "Sibyl is an experimental prototype. It has not been independently security-audited.",
+        width / 2,
+        mm(12),
+        "Helvetica",
+        7.5,
+        MID,
+    )
+    canvas.showPage()
+
+
+def build_pdf(output_path: Path, page_size: tuple[float, float], host: str, rules: list[str]) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    canvas = Canvas(str(output_path), pagesize=landscape(page_size), pageCompression=1)
-    canvas.setTitle("Paper Cipher Wheel - Exact Scale Printable Prototype")
-    canvas.setAuthor("Sibyl prototype")
-    draw_page_one(canvas, page_size)
+    # invariant=1 fixes the dates and document id. No compression, so the
+    # bytes do not depend on the machine's zlib build, and the printed
+    # address can be found in the file with grep.
+    canvas = Canvas(str(output_path), pagesize=landscape(page_size), pageCompression=0, invariant=1)
+    canvas.setTitle("Sibyl paper wheel")
+    canvas.setAuthor("Sibyl")
+    canvas.setSubject(f"Borrowed phones open only {host}")
+    draw_page_one(canvas, page_size, host)
     draw_page_two(canvas, page_size)
+    draw_page_three(canvas, page_size, host, rules)
     canvas.save()
 
 
 def main() -> None:
-    root = Path(__file__).resolve().parents[1]
-    output_dir = root / "output" / "pdf"
-    build_pdf(output_dir / "paper_cipher_wheel_v2_us_letter.pdf", LETTER)
-    build_pdf(output_dir / "paper_cipher_wheel_v2_a4.pdf", A4)
-    print(output_dir / "paper_cipher_wheel_v2_us_letter.pdf")
-    print(output_dir / "paper_cipher_wheel_v2_a4.pdf")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument(
+        "--helper-url",
+        required=True,
+        help="The borrowed-phone page, for example https://sibyl-helper.vercel.app",
+    )
+    parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    args = parser.parse_args()
+
+    host = helper_host(args.helper_url)
+    rules = load_rules(host)
+    for name, size in (("paper-cipher-wheel-us-letter.pdf", LETTER), ("paper-cipher-wheel-a4.pdf", A4)):
+        output = args.out_dir / name
+        build_pdf(output, size, host, rules)
+        print(output)
 
 
 if __name__ == "__main__":
