@@ -14,6 +14,7 @@ import {
   formatStampShare,
   formatPublicStampLabel,
   mapUniformBytesToStampValues,
+  padStampCiphertext,
   parseStampShare,
   signStampCiphertextMessage,
   unsignedStampCiphertextMessageSchema,
@@ -209,5 +210,44 @@ describe("signed ciphertext-only messages", () => {
         plaintext: "HELLO"
       })
     ).toThrow();
+  });
+});
+
+describe("length-hiding ciphertext padding", () => {
+  it("keeps the typed letters and fills the rest to 26 letters", () => {
+    const padded = padStampCiphertext("KFFPF");
+    expect(padded).toHaveLength(26);
+    expect(padded.startsWith("KFFPF")).toBe(true);
+    expect(padded).toMatch(/^[A-Z]{26}$/);
+  });
+
+  it("leaves a full 26-letter ciphertext unchanged", () => {
+    const full = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    expect(padStampCiphertext(full, () => {
+      throw new Error("no randomness should be needed");
+    })).toBe(full);
+  });
+
+  it("skips biased bytes so every filler letter is equally likely", () => {
+    const source = () =>
+      Uint8Array.from({ length: 26 }, (_, index) =>
+        index % 2 === 0 ? 255 : index
+      );
+    // Bytes 255 are rejected; bytes 1, 3, 5, ... map to B, D, F, ...
+    expect(padStampCiphertext("HELLOXX", source)).toBe(
+      "HELLOXXBDFHJLNPRTVXZBDFHJL"
+    );
+  });
+
+  it("rejects text the wheel cannot produce", () => {
+    expect(() => padStampCiphertext("")).toThrow();
+    expect(() => padStampCiphertext("hello")).toThrow();
+    expect(() => padStampCiphertext("A".repeat(27))).toThrow();
+  });
+
+  it("fails instead of looping when the random source is broken", () => {
+    expect(() =>
+      padStampCiphertext("HI", () => new Uint8Array(26).fill(255))
+    ).toThrow("Unable to collect enough random filler letters");
   });
 });

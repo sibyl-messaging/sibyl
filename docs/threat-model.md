@@ -22,7 +22,7 @@ The design specifically addresses the endpoint problem: ordinary encrypted messa
 - The number of helpers selected.
 - Ephemeral helper public keys and an HPKE encapsulation.
 - Public stamp labels and bundle lifecycle state.
-- Signed A–Z ciphertext and its length.
+- Signed A-Z ciphertext. The web client pads every message to 26 letters, so the relay sees a fixed length; the sending phone still sees how many letters were typed.
 - Delivery and acknowledgement state.
 
 They are not intended to receive readable message text, derived stamp values, HPKE exporter secrets, or helper private keys.
@@ -45,7 +45,11 @@ The user-selected helper count changes how many independent shares an attacker m
 
 ### Compromised main phone
 
-The intended benefit is that spyware reading the main phone's screen, keyboard, storage, or network traffic sees ciphertext and public metadata, not plaintext. A compromised main phone can still block messages, lie about setup state, select or reorder participants, and interfere with helper attachment. Protocol v2 does not yet prove confidentiality against a fully malicious main phone during setup.
+The intended benefit is that spyware reading the main phone's screen, keyboard, storage, or network traffic sees ciphertext and public metadata, not plaintext. That covers passive observation only. A compromised main phone can still block messages, lie about setup state, select or reorder participants, and interfere with helper attachment.
+
+Active control of one main phone is enough to break confidentiality today. During setup, the main phone decides which helper registration is attached to which bundle slot. A malicious main phone can attach the user's real helper to a bundle whose other side is an attacker helper, and attach an attacker helper opposite the friend's real helper. Both people then copy numbers the attacker also knows, and the attacker can decode and re-encode each message in transit without either person noticing. Preventing this needs a helper-to-helper check that passes through neither main phone nor the relay, such as a committed short authentication string compared over an independent channel.
+
+A compromised main phone is also usually within reach during setup and paper work, and can turn on its camera or microphone. The web client asks people to put the main phone out of sight before stamp numbers appear and while writing or decoding a message, but that protection depends on people following the instruction.
 
 ### Curious or compromised relay
 
@@ -68,7 +72,8 @@ Reusing a share or bundle exposes relationships between ciphertexts and can reve
 Sibyl does not currently promise:
 
 - anonymity or concealment of who communicated;
-- concealment of message timing or length;
+- concealment of message timing (length is hidden only by the web client's padding);
+- message integrity: the A-Z shift cipher is malleable, a hacked sending phone signs whatever it is given, and the web client does not yet verify signatures on received messages, so letters can be changed in transit;
 - availability when the relay blocks traffic;
 - deniability against signed-message records;
 - protection from physical observation or coercion;

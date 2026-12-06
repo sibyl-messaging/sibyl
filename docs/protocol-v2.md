@@ -65,6 +65,8 @@ KFFPF + 05 06 07 08 09 = PLMXO
 
 Only uppercase A-Z is supported in this first proof. A message contains 1-26 letters. Spaces and punctuation require a later, explicitly versioned encoding rule.
 
+The current web client hides message length. The sender ends the real message with `XX` before encoding it on paper and types only the encoded letters. Before signing, the sending phone fills the remaining positions with uniformly random A-Z letters, rejection-sampled the same way as stamp values. Every message therefore leaves the phone as 26 letters, and without the stamp the filler cannot be told apart from encoded letters. The recipient decodes until `XX`; anything after it is filler. This is a client convention, not a wire-format change: the relay still accepts 1-26 letters, and the sending phone still sees how many letters were typed.
+
 ## Ciphertext message
 
 The signable message contains only public routing metadata and A-Z ciphertext:

@@ -9,6 +9,7 @@ export * from "./stamp/types.js";
 export * from "./stamp/canonical.js";
 export * from "./stamp/derive.js";
 export * from "./stamp/wheel.js";
+export * from "./stamp/padding.js";
 export * from "./stamp/lifecycle.js";
 export * from "./stamp/message.js";
 export * from "./stamp/label.js";
