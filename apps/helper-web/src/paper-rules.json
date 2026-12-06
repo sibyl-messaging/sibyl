@@ -1,0 +1,12 @@
+{
+  "comment": "The paper rules. scripts/generate_paper_cipher_wheel.py prints them on the wheel PDF and the Getting Started page shows them. {address} is the borrowed-phone address without https://. Keep each rule to one or two short sentences.",
+  "rules": [
+    "On each borrowed phone, open only {address}. Type it yourself. Never get there from a link, a message, or a QR code.",
+    "Before you copy any numbers, compare the check code for every part by voice, on a call from a phone that is not your main phone. If a code is different, stop.",
+    "Use a different borrowed phone for each part. Never use one borrowed phone for two parts.",
+    "Keep your main phone in a bag or another room while stamp numbers or the real message are visible.",
+    "Never type or say the real message or the stamp numbers into any phone.",
+    "Use each stamp for one message only, then cross it out.",
+    "If any screen asks you to break one of these rules, it is an attack. Stop, and call your friend from a phone that is not your main phone."
+  ]
+}

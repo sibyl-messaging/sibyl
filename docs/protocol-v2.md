@@ -1,6 +1,8 @@
 # Sibyl Paper Stamp Protocol v2
 
-Status: working, experimental Protocol v2 prototype. Protocol core, relay coordination, borrowed-phone helper flow, signed ciphertext delivery, and atomic one-use consumption are implemented. Helper-transcript authentication, key transparency, deployment hardening, and independent review remain open.
+> **Superseded by [Protocol v3](protocol-v3.md).** The relay and pages no longer accept v2. This page is kept for history.
+
+Status (historical): working, experimental Protocol v2 prototype. Protocol core, relay coordination, borrowed-phone helper flow, signed ciphertext delivery, and atomic one-use consumption are implemented. Helper-transcript authentication, key transparency, deployment hardening, and independent review remain open.
 
 ## What this proves
 

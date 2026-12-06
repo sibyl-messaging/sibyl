@@ -60,6 +60,19 @@ jobs:
       - name: Build active applications
         run: npm run build
 
+      # The wheel PDFs carry the borrowed-phone address and the paper rules.
+      # They must be exactly what the generator makes from this commit.
+      - name: Use Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Check the printed wheel PDFs
+        run: |
+          python -m pip install --quiet -r scripts/requirements-printouts.txt
+          python scripts/generate_paper_cipher_wheel.py --helper-url https://sibyl-helper.vercel.app
+          git diff --exit-code -- apps/helper-web/public/printouts
+
       # Runs the whole stamp flow against a real relay: once honestly, and once
       # with a relay that swaps borrowed-phone keys, which must be caught.
       - name: Run stamp end-to-end checks

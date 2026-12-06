@@ -6,7 +6,8 @@ Sibyl is an experimental, unaudited security research project. Its source is int
 
 | Version | Status |
 | --- | --- |
-| Paper Stamp Protocol v2 | Active prototype; security reports welcome |
+| Paper Stamp Protocol v3 | Active prototype; security reports welcome |
+| Paper Stamp Protocol v2 | Superseded; no longer accepted by the relay |
 | Mobile token/grid prototype | Legacy and unsupported |
 | Punch-card prototype | Legacy and unsupported |
 
