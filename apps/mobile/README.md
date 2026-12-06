@@ -1,6 +1,6 @@
 # Sibyl Mobile — legacy experiment
 
-> **Unsupported:** this application implements an earlier token/grid and ghost-rendering experiment. It is not the current Paper Stamp Protocol v2 client and is not part of Sibyl's current security claim.
+> **Unsupported:** this application implements an earlier token/grid and ghost-rendering experiment. It is not a Paper Stamp Protocol v3 client, does not build against the current protocol package, and is not part of Sibyl’s current security claim.
 
 The code is retained temporarily as research history. See [`docs/legacy.md`](../../docs/legacy.md) for the boundary between legacy and current code.
 

@@ -32,7 +32,7 @@ The current helper protocol uses X25519 HPKE, HKDF-SHA256, rejection sampling fo
 | `packages/protocol/src/stamp` | Current protocol | Paper-share derivation, lifecycle rules, signatures, and wheel math |
 | `services/relay` | Current, with legacy routes | Authentication, pairing coordination, bundle state, and ciphertext delivery |
 | `scripts/generate_paper_cipher_wheel.py` | Current asset source | Generates the printable paper wheel |
-| `apps/mobile` | Legacy experiment | Earlier token/grid and ghost-rendering approach; not Protocol v2 |
+| `apps/mobile` | Legacy experiment | Earlier token/grid and ghost-rendering approach; not Protocol v3 |
 | `apps/punchcard-web` | Legacy experiment | Earlier punch-card browser demo; not Protocol v2 |
 
 Legacy code remains for research history and is not part of the current security claim. See [Legacy experiments](docs/legacy.md).

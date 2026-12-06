@@ -1,12 +1,18 @@
-import type {
-  SignedStampCiphertextMessage,
-  StampBundleDescriptor,
-  StampHelperAttachmentClaim,
-  StampHelperRole,
-  StampHelperSlot,
-  StampHelperStatus
+import {
+  STAMP_PROTOCOL_VERSION,
+  type SignedStampCiphertextMessage,
+  type StampBundleDescriptor,
+  type StampHelperAbortReason,
+  type StampHelperAttachmentClaim,
+  type StampHelperRole,
+  type StampHelperSlot,
+  type StampHelperStatus
 } from "@sibyl/protocol";
 import type { Pool, PoolClient } from "pg";
+
+// Interpolated into SQL as a plain number. Rows from older protocol versions
+// stay in the database but are never offered, attached, or advanced again.
+const PROTOCOL_VERSION: number = STAMP_PROTOCOL_VERSION;
 
 export interface StampPairCreateRecord {
   pairId: string;
@@ -28,7 +34,13 @@ export interface RegisterStampHelperRecord {
   registrationId: string;
   accessTokenHash: string;
   hpkePublicKey: string;
+  checkCommitment: string;
   expiresAtMs: number;
+}
+
+export interface StoredStampHelperCheckCommitment {
+  hpkePublicKey: string;
+  checkCommitment: string;
 }
 
 export interface CreateStampHelperClaimRecord {
@@ -89,8 +101,22 @@ export interface StampRelayRepository {
     tokenHash: string,
     nowMs: number
   ): Promise<StampHelperStatus | null>;
+  getHelperCheckCommitment(
+    tokenHash: string,
+    nowMs: number
+  ): Promise<StoredStampHelperCheckCommitment | null>;
+  revealCheckNonce(
+    tokenHash: string,
+    checkNonce: string,
+    nowMs: number
+  ): Promise<StampHelperStatus | null>;
   confirmHelper(
     tokenHash: string,
+    nowMs: number
+  ): Promise<StampHelperStatus | null>;
+  abortHelper(
+    tokenHash: string,
+    reason: StampHelperAbortReason,
     nowMs: number
   ): Promise<StampHelperStatus | null>;
   consumeBundleAndStoreMessage(
@@ -127,6 +153,7 @@ interface ClaimRow {
 interface HelperStatusRow {
   registration_id: string;
   own_public_key: string;
+  own_check_nonce_revealed: boolean;
   pair_id: string | null;
   bundle_id: string | null;
   share_index: number | null;
@@ -134,18 +161,22 @@ interface HelperStatusRow {
   pair_state: "waiting" | "paired" | "confirmed" | null;
   hpke_encapsulation: string | null;
   peer_public_key: string | null;
+  peer_check_commitment: string | null;
+  peer_check_nonce: string | null;
   own_confirmed_at: Date | null;
   peer_confirmed_at: Date | null;
   expires_at: Date;
   session_id: string | null;
   initiator_user_id: string | null;
   recipient_user_id: string | null;
+  share_count: number | null;
   bundle_sequence: number | null;
+  bundle_state: StampBundleDescriptor["state"] | null;
   has_pending_claim: boolean;
 }
 
 interface MessageRow {
-  version: 2;
+  version: typeof STAMP_PROTOCOL_VERSION;
   id: string;
   conversation_id: string;
   bundle_id: string;
@@ -182,8 +213,9 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
       const bundleResult = await client.query<BundleRow>(
         `INSERT INTO stamp_bundles (
            id, session_id, conversation_id, initiator_user_id,
-           recipient_user_id, share_count, bundle_sequence, state, expires_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'proposed', $8)
+           recipient_user_id, share_count, bundle_sequence, state, expires_at,
+           protocol_version
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'proposed', $8, ${PROTOCOL_VERSION})
          RETURNING id, session_id, initiator_user_id, recipient_user_id,
                    share_count, bundle_sequence, state, created_at`,
         [
@@ -234,6 +266,7 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
          AND ($2 = initiator_user_id OR $2 = recipient_user_id)
          AND state IN ('proposed', 'pairing', 'ready')
          AND expires_at > $3
+         AND protocol_version = ${PROTOCOL_VERSION}
        ORDER BY created_at DESC
        LIMIT 1`,
       [conversationId, userId, new Date(nowMs).toISOString()]
@@ -258,7 +291,7 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
       [bundleId]
     );
     return result.rows.map((row) => ({
-      version: 2,
+      version: STAMP_PROTOCOL_VERSION,
       pairId: row.pair_id,
       bundleId,
       shareIndex: row.share_index,
@@ -287,12 +320,13 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
   async registerHelper(input: RegisterStampHelperRecord): Promise<void> {
     await this.pool.query(
       `INSERT INTO stamp_helper_registrations (
-         id, access_token_hash, hpke_public_key, expires_at
-       ) VALUES ($1, $2, $3, $4)`,
+         id, access_token_hash, hpke_public_key, check_commitment, expires_at
+       ) VALUES ($1, $2, $3, $4, $5)`,
       [
         input.registrationId,
         input.accessTokenHash,
         input.hpkePublicKey,
+        input.checkCommitment,
         new Date(input.expiresAtMs).toISOString()
       ]
     );
@@ -321,8 +355,10 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
          WHERE registration.id = $4
            AND registration.expires_at > $7
            AND registration.attached_at IS NULL
+           AND registration.check_commitment IS NOT NULL
            AND bundle.expires_at > $7
            AND bundle.state IN ('proposed', 'pairing')
+           AND bundle.protocol_version = ${PROTOCOL_VERSION}
            AND side.helper_registration_id IS NULL
            AND (
              (side.role = 'initiator' AND bundle.initiator_user_id = $5) OR
@@ -417,14 +453,12 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
         pair_id: string;
         bundle_id: string;
         role: StampHelperRole;
-        hpke_public_key: string;
       }>(
         `SELECT claim.id AS claim_id,
                 registration.id AS registration_id,
                 pair.id AS pair_id,
                 pair.bundle_id,
-                claim.role,
-                registration.hpke_public_key
+                claim.role
          FROM stamp_helper_attachment_claims claim
          JOIN stamp_helper_registrations registration
            ON registration.id = claim.registration_id
@@ -438,8 +472,10 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
            AND claim.expires_at > $3
            AND registration.expires_at > $3
            AND registration.attached_at IS NULL
+           AND registration.check_commitment IS NOT NULL
            AND bundle.expires_at > $3
            AND bundle.state IN ('proposed', 'pairing')
+           AND bundle.protocol_version = ${PROTOCOL_VERSION}
            AND side.helper_registration_id IS NULL
          FOR UPDATE OF claim, registration, side`,
         [tokenHash, linkCodeHash, new Date(nowMs).toISOString()]
@@ -450,20 +486,16 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
         return null;
       }
 
+      // The helper's key is read from its registration row; the old
+      // stamp_helper_sides.hpke_public_key column is no longer written.
       await client.query(
         `UPDATE stamp_helper_sides
          SET helper_registration_id = $1,
-             hpke_public_key = $2,
              joined_at = NOW()
-         WHERE pair_id = $3
-           AND role = $4
+         WHERE pair_id = $2
+           AND role = $3
            AND helper_registration_id IS NULL`,
-        [
-          claim.registration_id,
-          claim.hpke_public_key,
-          claim.pair_id,
-          claim.role
-        ]
+        [claim.registration_id, claim.pair_id, claim.role]
       );
       await client.query(
         `UPDATE stamp_helper_registrations
@@ -524,6 +556,7 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
          AND pair.bundle_id = bundle.id
          AND pair.state = 'paired'
          AND bundle.state = 'pairing'
+         AND bundle.protocol_version = ${PROTOCOL_VERSION}
          AND registration.expires_at > $3
          AND bundle.expires_at > $3
          AND (
@@ -542,9 +575,12 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
     tokenHash: string,
     nowMs: number
   ): Promise<StampHelperStatus | null> {
+    // Everything about the partner (key, commitment, revealed nonce) is read
+    // from the partner's own registration row, which only ever gains values.
     const result = await this.pool.query<HelperStatusRow>(
       `SELECT registration.id AS registration_id,
               registration.hpke_public_key AS own_public_key,
+              registration.check_nonce IS NOT NULL AS own_check_nonce_revealed,
               pair.id AS pair_id,
               pair.bundle_id,
               pair.share_index,
@@ -552,13 +588,17 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
               pair.state AS pair_state,
               pair.hpke_encapsulation,
               peer_registration.hpke_public_key AS peer_public_key,
+              peer_registration.check_commitment AS peer_check_commitment,
+              peer_registration.check_nonce AS peer_check_nonce,
               own.confirmed_at AS own_confirmed_at,
               peer.confirmed_at AS peer_confirmed_at,
               COALESCE(LEAST(registration.expires_at, bundle.expires_at), registration.expires_at) AS expires_at,
               bundle.session_id,
               bundle.initiator_user_id,
               bundle.recipient_user_id,
+              bundle.share_count,
               bundle.bundle_sequence,
+              bundle.state AS bundle_state,
               EXISTS (
                 SELECT 1
                 FROM stamp_helper_attachment_claims pending_claim
@@ -576,10 +616,88 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
        LEFT JOIN stamp_helper_registrations peer_registration
          ON peer_registration.id = peer.helper_registration_id
        WHERE registration.access_token_hash = $1
-         AND registration.expires_at > $2`,
+         AND registration.expires_at > $2
+         AND registration.check_commitment IS NOT NULL`,
       [tokenHash, new Date(nowMs).toISOString()]
     );
     return result.rows[0] ? mapHelperStatusRow(result.rows[0]) : null;
+  }
+
+  async getHelperCheckCommitment(
+    tokenHash: string,
+    nowMs: number
+  ): Promise<StoredStampHelperCheckCommitment | null> {
+    const result = await this.pool.query<{
+      hpke_public_key: string;
+      check_commitment: string;
+    }>(
+      `SELECT hpke_public_key, check_commitment
+       FROM stamp_helper_registrations
+       WHERE access_token_hash = $1
+         AND expires_at > $2
+         AND check_commitment IS NOT NULL`,
+      [tokenHash, new Date(nowMs).toISOString()]
+    );
+    const row = result.rows[0];
+    return row
+      ? { hpkePublicKey: row.hpke_public_key, checkCommitment: row.check_commitment }
+      : null;
+  }
+
+  /**
+   * Stores this helper's check nonce. The service has already checked that
+   * the nonce opens the helper's commitment. A nonce is only accepted once
+   * the pair's key exchange is fixed, and never changes after that: sending
+   * the same nonce again succeeds, a different one is refused.
+   */
+  async revealCheckNonce(
+    tokenHash: string,
+    checkNonce: string,
+    nowMs: number
+  ): Promise<StampHelperStatus | null> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      // Same lock as confirmHelper and abortHelper, so a reveal never lands
+      // in a bundle that another helper just stopped.
+      await lockBundleForHelper(client, tokenHash);
+      const revealed = await client.query(
+        `UPDATE stamp_helper_registrations registration
+         SET check_nonce = COALESCE(registration.check_nonce, $2),
+             check_revealed_at = COALESCE(registration.check_revealed_at, NOW())
+         FROM stamp_helper_sides side,
+              stamp_helper_pairs pair,
+              stamp_bundles bundle
+         WHERE registration.access_token_hash = $1
+           AND side.helper_registration_id = registration.id
+           AND pair.id = side.pair_id
+           AND bundle.id = pair.bundle_id
+           AND registration.expires_at > $3
+           AND registration.check_commitment IS NOT NULL
+           AND pair.state IN ('paired', 'confirmed')
+           AND pair.hpke_encapsulation IS NOT NULL
+           AND bundle.state = 'pairing'
+           AND bundle.expires_at > $3
+           AND bundle.protocol_version = ${PROTOCOL_VERSION}
+           AND (
+             registration.check_nonce IS NULL OR
+             registration.check_nonce = $2
+           )
+         RETURNING registration.id`,
+        [tokenHash, checkNonce, new Date(nowMs).toISOString()]
+      );
+      if (!revealed.rowCount) {
+        await client.query("ROLLBACK");
+        return null;
+      }
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+    return this.getHelperStatus(tokenHash, nowMs);
   }
 
   async confirmHelper(
@@ -594,17 +712,7 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
       // pair (or the last pair of the bundle) never becomes confirmed and the
       // bundle is stuck in pairing. Under READ COMMITTED, every statement after
       // this lock sees whatever the previous confirmation committed.
-      await client.query(
-        `SELECT bundle.id
-         FROM stamp_helper_registrations registration
-         JOIN stamp_helper_sides side
-           ON side.helper_registration_id = registration.id
-         JOIN stamp_helper_pairs pair ON pair.id = side.pair_id
-         JOIN stamp_bundles bundle ON bundle.id = pair.bundle_id
-         WHERE registration.access_token_hash = $1
-         FOR UPDATE OF bundle`,
-        [tokenHash]
-      );
+      await lockBundleForHelper(client, tokenHash);
       const confirmed = await client.query(
         `UPDATE stamp_helper_sides side
          SET confirmed_at = COALESCE(side.confirmed_at, NOW())
@@ -621,6 +729,17 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
                AND pair.hpke_encapsulation IS NOT NULL
                AND bundle.expires_at > $2
                AND bundle.state IN ('pairing', 'ready')
+               AND bundle.protocol_version = ${PROTOCOL_VERSION}
+               -- Both helpers must have revealed their check nonces, so
+               -- both people could compare their check codes.
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM stamp_helper_sides pair_side
+                 LEFT JOIN stamp_helper_registrations pair_registration
+                   ON pair_registration.id = pair_side.helper_registration_id
+                 WHERE pair_side.pair_id = pair.id
+                   AND pair_registration.check_nonce IS NULL
+               )
            )
          RETURNING side.pair_id`,
         [tokenHash, new Date(nowMs).toISOString()]
@@ -668,6 +787,67 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
     return this.getHelperStatus(tokenHash, nowMs);
   }
 
+  /**
+   * Fails the whole bundle this helper belongs to, so every helper of it
+   * stops. Allowed while the bundle is being set up; stopping an already
+   * failed bundle again succeeds without changing it.
+   */
+  async abortHelper(
+    tokenHash: string,
+    reason: StampHelperAbortReason,
+    nowMs: number
+  ): Promise<StampHelperStatus | null> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      // Bundle first, like confirmHelper: an abort and a confirmation of the
+      // same bundle run one at a time, so the bundle ends either failed or
+      // ready, never both.
+      const locked = await client.query<{
+        id: string;
+        state: StampBundleDescriptor["state"];
+      }>(
+        `SELECT bundle.id, bundle.state
+         FROM stamp_helper_registrations registration
+         JOIN stamp_helper_sides side
+           ON side.helper_registration_id = registration.id
+         JOIN stamp_helper_pairs pair ON pair.id = side.pair_id
+         JOIN stamp_bundles bundle ON bundle.id = pair.bundle_id
+         WHERE registration.access_token_hash = $1
+           AND registration.expires_at > $2
+           AND registration.check_commitment IS NOT NULL
+           AND bundle.protocol_version = ${PROTOCOL_VERSION}
+         FOR UPDATE OF bundle`,
+        [tokenHash, new Date(nowMs).toISOString()]
+      );
+      const bundle = locked.rows[0];
+      if (
+        !bundle ||
+        (bundle.state !== "proposed" &&
+          bundle.state !== "pairing" &&
+          bundle.state !== "failed")
+      ) {
+        await client.query("ROLLBACK");
+        return null;
+      }
+      await client.query(
+        `UPDATE stamp_bundles
+         SET state = 'failed',
+             failed_reason = $2
+         WHERE id = $1
+           AND state IN ('proposed', 'pairing')`,
+        [bundle.id, reason]
+      );
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+    return this.getHelperStatus(tokenHash, nowMs);
+  }
+
   async consumeBundleAndStoreMessage(
     message: SignedStampCiphertextMessage,
     nowMs: number
@@ -686,6 +866,7 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
            AND recipient_user_id = $5
            AND state = 'ready'
            AND expires_at > $6
+           AND protocol_version = $7
          RETURNING id`,
         [
           message.messageId,
@@ -693,7 +874,8 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
           message.conversationId,
           message.senderUserId,
           message.recipientUserId,
-          new Date(nowMs).toISOString()
+          new Date(nowMs).toISOString(),
+          message.version
         ]
       );
       if (!consumed.rowCount) {
@@ -737,6 +919,7 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
        FROM stamp_messages
        WHERE recipient_user_id = $1
          AND acknowledged_at IS NULL
+         AND version = ${PROTOCOL_VERSION}
        ORDER BY accepted_at ASC`,
       [userId]
     );
@@ -784,16 +967,35 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
       `SELECT id, session_id, initiator_user_id, recipient_user_id,
               share_count, bundle_sequence, state, created_at
        FROM stamp_bundles
-       WHERE id = $1 ${userClause}`,
+       WHERE id = $1
+         AND protocol_version = ${PROTOCOL_VERSION}
+         ${userClause}`,
       values
     );
     return result.rows[0] ? mapBundleRow(result.rows[0]) : null;
   }
 }
 
+async function lockBundleForHelper(
+  client: PoolClient,
+  tokenHash: string
+): Promise<void> {
+  await client.query(
+    `SELECT bundle.id
+     FROM stamp_helper_registrations registration
+     JOIN stamp_helper_sides side
+       ON side.helper_registration_id = registration.id
+     JOIN stamp_helper_pairs pair ON pair.id = side.pair_id
+     JOIN stamp_bundles bundle ON bundle.id = pair.bundle_id
+     WHERE registration.access_token_hash = $1
+     FOR UPDATE OF bundle`,
+    [tokenHash]
+  );
+}
+
 function mapBundleRow(row: BundleRow): StampBundleDescriptor {
   return {
-    version: 2,
+    version: STAMP_PROTOCOL_VERSION,
     sessionId: row.session_id,
     bundleId: row.id,
     initiatorUserId: row.initiator_user_id,
@@ -833,30 +1035,34 @@ function mapHelperStatusRow(row: HelperStatusRow): StampHelperStatus {
     ? row.has_pending_claim
       ? "waiting_for_code"
       : "waiting_for_scan"
-    : !hasPeer
-      ? "waiting_for_partner"
-      : row.pair_state === "confirmed"
-        ? "confirmed"
-        : "paired";
+    : row.bundle_state === "failed"
+      ? "failed"
+      : !hasPeer
+        ? "waiting_for_partner"
+        : row.pair_state === "confirmed"
+          ? "confirmed"
+          : "paired";
   const shareContext =
     row.session_id &&
     row.bundle_id &&
     row.initiator_user_id &&
     row.recipient_user_id &&
     row.share_index !== null &&
+    row.share_count !== null &&
     row.bundle_sequence !== null
       ? {
-          version: 2 as const,
+          version: STAMP_PROTOCOL_VERSION,
           sessionId: row.session_id,
           bundleId: row.bundle_id,
           initiatorUserId: row.initiator_user_id,
           recipientUserId: row.recipient_user_id,
           shareIndex: row.share_index,
+          shareCount: row.share_count,
           bundleSequence: row.bundle_sequence
         }
       : null;
   return {
-    version: 2,
+    version: STAMP_PROTOCOL_VERSION,
     registrationId: row.registration_id,
     state,
     pairId: row.pair_id,
@@ -867,6 +1073,9 @@ function mapHelperStatusRow(row: HelperStatusRow): StampHelperStatus {
     ownHpkePublicKey: row.own_public_key,
     peerHpkePublicKey: row.peer_public_key,
     hpkeEncapsulation: row.hpke_encapsulation,
+    peerCheckCommitment: row.peer_check_commitment,
+    peerCheckNonce: row.peer_check_nonce,
+    ownCheckNonceRevealed: row.own_check_nonce_revealed,
     ownConfirmed: row.own_confirmed_at !== null,
     peerConfirmed: row.peer_confirmed_at !== null,
     expiresAtMs: row.expires_at.getTime()

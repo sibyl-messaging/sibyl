@@ -8,6 +8,7 @@ export * from "./stamp/constants.js";
 export * from "./stamp/types.js";
 export * from "./stamp/canonical.js";
 export * from "./stamp/derive.js";
+export * from "./stamp/check.js";
 export * from "./stamp/wheel.js";
 export * from "./stamp/padding.js";
 export * from "./stamp/lifecycle.js";

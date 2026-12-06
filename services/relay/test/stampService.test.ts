@@ -2,14 +2,25 @@ import { createHash } from "node:crypto";
 
 import { ed25519 } from "@noble/curves/ed25519";
 import {
+  CHECK_NONCE_BYTES,
+  computeCheckCommitment,
+  HELPER_ENCAPSULATION_BYTES,
+  HELPER_PUBLIC_KEY_BYTES,
   signStampCiphertextMessage,
   stampHelperQrPayloadSchema,
+  STAMP_PROTOCOL_VERSION,
   type SignedStampCiphertextMessage,
   type StampBundleDescriptor,
+  type StampHelperAbortReason,
   type StampHelperRole,
   type StampHelperSlot,
   type StampHelperStatus
 } from "@sibyl/protocol";
+import {
+  HelperCryptoSession,
+  HelperPairing,
+  type PairingAction
+} from "@sibyl/protocol/helper";
 import { describe, expect, it } from "vitest";
 
 import type {
@@ -17,6 +28,7 @@ import type {
   CreateStampHelperClaimRecord,
   RegisterStampHelperRecord,
   StampRelayRepository,
+  StoredStampHelperCheckCommitment,
   StoredStampHelperClaim
 } from "../src/services/stampRepository.js";
 import { StampService } from "../src/services/stampService.js";
@@ -31,6 +43,7 @@ const ALICE_AUTH: AuthContext = {
 
 interface MemoryRegistration extends RegisterStampHelperRecord {
   attached: boolean;
+  checkNonce: string | null;
 }
 
 interface MemorySide {
@@ -61,8 +74,10 @@ interface MemoryClaim {
   approved: boolean;
 }
 
+/** Mirrors the rules of PostgresStampRelayRepository without a database. */
 class MemoryStampRepository implements StampRelayRepository {
   readonly bundles = new Map<string, StampBundleDescriptor>();
+  readonly failedReasons = new Map<string, StampHelperAbortReason>();
   readonly records: CreateStampBundleRecord[] = [];
   readonly registrations = new Map<string, MemoryRegistration>();
   readonly claims = new Map<string, MemoryClaim>();
@@ -75,7 +90,7 @@ class MemoryStampRepository implements StampRelayRepository {
   async createBundle(input: CreateStampBundleRecord): Promise<StampBundleDescriptor> {
     this.records.push(structuredClone(input));
     const descriptor: StampBundleDescriptor = {
-      version: 2,
+      version: STAMP_PROTOCOL_VERSION,
       sessionId: input.sessionId,
       bundleId: input.bundleId,
       initiatorUserId: input.initiatorUserId,
@@ -125,7 +140,10 @@ class MemoryStampRepository implements StampRelayRepository {
         (item) =>
           item.conversationId === conversationId &&
           (item.initiatorUserId === userId || item.recipientUserId === userId) &&
-          item.expiresAtMs > nowMs
+          item.expiresAtMs > nowMs &&
+          ["proposed", "pairing", "ready"].includes(
+            this.bundles.get(item.bundleId)!.state
+          )
       );
     return record ? this.bundles.get(record.bundleId) ?? null : null;
   }
@@ -153,7 +171,11 @@ class MemoryStampRepository implements StampRelayRepository {
   }
 
   async registerHelper(input: RegisterStampHelperRecord): Promise<void> {
-    this.registrations.set(input.registrationId, { ...input, attached: false });
+    this.registrations.set(input.registrationId, {
+      ...input,
+      attached: false,
+      checkNonce: null
+    });
   }
 
   async createAttachmentClaim(
@@ -165,7 +187,8 @@ class MemoryStampRepository implements StampRelayRepository {
     if (
       !pair || !bundle || pair.bundleId !== bundle.bundleId || !registration ||
       registration.expiresAtMs <= input.nowMs || registration.attached ||
-      this.expiresAt(bundle.bundleId) <= input.nowMs
+      this.expiresAt(bundle.bundleId) <= input.nowMs ||
+      (bundle.state !== "proposed" && bundle.state !== "pairing")
     ) {
       return null;
     }
@@ -227,14 +250,19 @@ class MemoryStampRepository implements StampRelayRepository {
     );
     if (!claim) return null;
     const pair = this.pairs.get(claim.pairId)!;
-    if (pair.sides[claim.role].registrationId) return null;
+    const bundle = this.bundles.get(pair.bundleId)!;
+    if (
+      pair.sides[claim.role].registrationId ||
+      (bundle.state !== "proposed" && bundle.state !== "pairing")
+    ) {
+      return null;
+    }
     pair.sides[claim.role].registrationId = access.registration.registrationId;
     access.registration.attached = true;
     claim.approved = true;
     if (pair.sides.initiator.registrationId && pair.sides.recipient.registrationId) {
       pair.state = "paired";
     }
-    const bundle = this.bundles.get(pair.bundleId)!;
     if (bundle.state === "proposed") {
       this.bundles.set(bundle.bundleId, { ...bundle, state: "pairing" });
     }
@@ -249,6 +277,20 @@ class MemoryStampRepository implements StampRelayRepository {
     return this.status(access.registration, access.pair, access.side);
   }
 
+  async getHelperCheckCommitment(
+    tokenHash: string,
+    nowMs: number
+  ): Promise<StoredStampHelperCheckCommitment | null> {
+    const access = this.findRegistration(tokenHash);
+    if (!access || access.registration.expiresAtMs <= nowMs) {
+      return null;
+    }
+    return {
+      hpkePublicKey: access.registration.hpkePublicKey,
+      checkCommitment: access.registration.checkCommitment
+    };
+  }
+
   async publishHpkeEncapsulation(
     tokenHash: string,
     hpkeEncapsulation: string,
@@ -258,12 +300,33 @@ class MemoryStampRepository implements StampRelayRepository {
     if (
       !access?.pair || !access.side || access.side.role !== "initiator" ||
       access.pair.state !== "paired" || access.registration.expiresAtMs <= nowMs ||
+      this.bundles.get(access.pair.bundleId)!.state !== "pairing" ||
       (access.pair.hpkeEncapsulation !== null &&
         access.pair.hpkeEncapsulation !== hpkeEncapsulation)
     ) {
       return null;
     }
     access.pair.hpkeEncapsulation = hpkeEncapsulation;
+    return this.status(access.registration, access.pair, access.side);
+  }
+
+  async revealCheckNonce(
+    tokenHash: string,
+    checkNonce: string,
+    nowMs: number
+  ): Promise<StampHelperStatus | null> {
+    const access = this.findRegistration(tokenHash);
+    if (
+      !access?.pair || !access.side || access.pair.state === "waiting" ||
+      !access.pair.hpkeEncapsulation || access.registration.expiresAtMs <= nowMs ||
+      this.bundles.get(access.pair.bundleId)!.state !== "pairing" ||
+      this.expiresAt(access.pair.bundleId) <= nowMs ||
+      (access.registration.checkNonce !== null &&
+        access.registration.checkNonce !== checkNonce)
+    ) {
+      return null;
+    }
+    access.registration.checkNonce = checkNonce;
     return this.status(access.registration, access.pair, access.side);
   }
 
@@ -275,16 +338,49 @@ class MemoryStampRepository implements StampRelayRepository {
     ) {
       return null;
     }
+    const bundle = this.bundles.get(access.pair.bundleId)!;
+    const bothRevealed = Object.values(access.pair.sides).every((side) =>
+      side.registrationId
+        ? this.registrations.get(side.registrationId)!.checkNonce !== null
+        : false
+    );
+    if (
+      !bothRevealed ||
+      (bundle.state !== "pairing" && bundle.state !== "ready")
+    ) {
+      return null;
+    }
     access.side.confirmed = true;
     if (access.pair.sides.initiator.confirmed && access.pair.sides.recipient.confirmed) {
       access.pair.state = "confirmed";
     }
-    const bundle = this.bundles.get(access.pair.bundleId)!;
     const bundlePairs = [...this.pairs.values()].filter(
       (pair) => pair.bundleId === bundle.bundleId
     );
-    if (bundlePairs.every((pair) => pair.state === "confirmed")) {
+    if (
+      bundle.state === "pairing" &&
+      bundlePairs.every((pair) => pair.state === "confirmed")
+    ) {
       this.bundles.set(bundle.bundleId, { ...bundle, state: "ready" });
+    }
+    return this.status(access.registration, access.pair, access.side);
+  }
+
+  async abortHelper(
+    tokenHash: string,
+    reason: StampHelperAbortReason,
+    nowMs: number
+  ): Promise<StampHelperStatus | null> {
+    const access = this.findRegistration(tokenHash);
+    if (!access?.pair || !access.side || access.registration.expiresAtMs <= nowMs) {
+      return null;
+    }
+    const bundle = this.bundles.get(access.pair.bundleId)!;
+    if (bundle.state === "proposed" || bundle.state === "pairing") {
+      this.bundles.set(bundle.bundleId, { ...bundle, state: "failed" });
+      this.failedReasons.set(bundle.bundleId, reason);
+    } else if (bundle.state !== "failed") {
+      return null;
     }
     return this.status(access.registration, access.pair, access.side);
   }
@@ -354,7 +450,7 @@ class MemoryStampRepository implements StampRelayRepository {
           claim.expiresAtMs > this.nowMs
       );
       return {
-        version: 2,
+        version: STAMP_PROTOCOL_VERSION,
         registrationId: registration.registrationId,
         state: hasPendingClaim ? "waiting_for_code" : "waiting_for_scan",
         pairId: null,
@@ -365,6 +461,9 @@ class MemoryStampRepository implements StampRelayRepository {
         ownHpkePublicKey: registration.hpkePublicKey,
         peerHpkePublicKey: null,
         hpkeEncapsulation: null,
+        peerCheckCommitment: null,
+        peerCheckNonce: null,
+        ownCheckNonceRevealed: registration.checkNonce !== null,
         ownConfirmed: false,
         peerConfirmed: false,
         expiresAtMs: registration.expiresAtMs
@@ -376,29 +475,35 @@ class MemoryStampRepository implements StampRelayRepository {
       : undefined;
     const bundle = this.bundles.get(pair.bundleId)!;
     return {
-      version: 2,
+      version: STAMP_PROTOCOL_VERSION,
       registrationId: registration.registrationId,
-      state: pair.state === "confirmed"
-        ? "confirmed"
-        : pair.state === "paired"
-          ? "paired"
-          : "waiting_for_partner",
+      state: bundle.state === "failed"
+        ? "failed"
+        : !peerRegistration
+          ? "waiting_for_partner"
+          : pair.state === "confirmed"
+            ? "confirmed"
+            : "paired",
       pairId: pair.pairId,
       bundleId: pair.bundleId,
       shareIndex: pair.shareIndex,
       role: side.role,
       shareContext: {
-        version: 2,
+        version: STAMP_PROTOCOL_VERSION,
         sessionId: bundle.sessionId,
         bundleId: bundle.bundleId,
         initiatorUserId: bundle.initiatorUserId,
         recipientUserId: bundle.recipientUserId,
         shareIndex: pair.shareIndex,
+        shareCount: bundle.shareCount,
         bundleSequence: bundle.bundleSequence
       },
       ownHpkePublicKey: registration.hpkePublicKey,
       peerHpkePublicKey: peerRegistration?.hpkePublicKey ?? null,
       hpkeEncapsulation: pair.hpkeEncapsulation,
+      peerCheckCommitment: peerRegistration?.checkCommitment ?? null,
+      peerCheckNonce: peerRegistration?.checkNonce ?? null,
+      ownCheckNonceRevealed: registration.checkNonce !== null,
       ownConfirmed: side.confirmed,
       peerConfirmed: peer.confirmed,
       expiresAtMs: Math.min(registration.expiresAtMs, this.expiresAt(pair.bundleId))
@@ -407,7 +512,7 @@ class MemoryStampRepository implements StampRelayRepository {
 
   private slot(pair: MemoryPair, role: StampHelperRole): StampHelperSlot {
     return {
-      version: 2,
+      version: STAMP_PROTOCOL_VERSION,
       pairId: pair.pairId,
       bundleId: pair.bundleId,
       shareIndex: pair.shareIndex,
@@ -452,8 +557,29 @@ function createHarness() {
   return { repository, service };
 }
 
-function publicKey(value: number): string {
-  return Buffer.from(new Uint8Array(32).fill(value)).toString("base64");
+function base64(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString("base64");
+}
+
+interface HelperKeys {
+  hpkePublicKey: string;
+  checkCommitment: string;
+  checkNonce: string;
+}
+
+/** A full-size helper key with a nonce and the commitment that it opens. */
+function helperKeys(value: number): HelperKeys {
+  const publicKey = new Uint8Array(HELPER_PUBLIC_KEY_BYTES).fill(value);
+  const nonce = new Uint8Array(CHECK_NONCE_BYTES).fill(value + 100);
+  return {
+    hpkePublicKey: base64(publicKey),
+    checkCommitment: base64(computeCheckCommitment(publicKey, nonce)),
+    checkNonce: base64(nonce)
+  };
+}
+
+function encapsulation(value: number): string {
+  return base64(new Uint8Array(HELPER_ENCAPSULATION_BYTES).fill(value));
 }
 
 async function registerAndAttach(
@@ -462,7 +588,11 @@ async function registerAndAttach(
   userId: string,
   keyValue: number
 ) {
-  const registration = await service.registerHelper({ hpkePublicKey: publicKey(keyValue) });
+  const keys = helperKeys(keyValue);
+  const registration = await service.registerHelper({
+    hpkePublicKey: keys.hpkePublicKey,
+    checkCommitment: keys.checkCommitment
+  });
   const linkCode = String(100_000 + keyValue).slice(-6);
   const claim = await service.attachHelper(
     {
@@ -477,37 +607,66 @@ async function registerAndAttach(
     registrationToken: registration.registrationToken,
     linkCode
   });
-  return { ...registration, claimId: claim.claimId };
+  return { ...registration, claimId: claim.claimId, checkNonce: keys.checkNonce };
 }
 
-async function prepareReadyBundle() {
-  const harness = createHarness();
-  const created = await harness.service.createBundle({
+async function createTwoPartBundle(service: StampService) {
+  return service.createBundle({
     conversationId: "conversation_alice_bob",
     shareCount: 2,
     initiatorUserId: "alice",
     recipientUserId: "bob"
   });
-  for (let index = 0; index < created.initiatorSlots.length; index += 1) {
-    const initiator = await registerAndAttach(
-      harness.service, created.initiatorSlots[index]!, "alice", index + 1
-    );
-    const recipient = await registerAndAttach(
-      harness.service, created.recipientSlots[index]!, "bob", index + 11
-    );
-    await harness.service.publishHpkeEncapsulation({
-      registrationToken: initiator.registrationToken,
-      hpkeEncapsulation: publicKey(index + 21)
+}
+
+/** Attaches both helpers of one part and publishes the encapsulation. */
+async function preparePair(
+  service: StampService,
+  created: Awaited<ReturnType<typeof createTwoPartBundle>>,
+  index: number
+) {
+  const initiator = await registerAndAttach(
+    service, created.initiatorSlots[index]!, "alice", index + 1
+  );
+  const recipient = await registerAndAttach(
+    service, created.recipientSlots[index]!, "bob", index + 11
+  );
+  await service.publishHpkeEncapsulation({
+    registrationToken: initiator.registrationToken,
+    hpkeEncapsulation: encapsulation(index + 21)
+  });
+  return { initiator, recipient };
+}
+
+async function revealBoth(
+  service: StampService,
+  pair: Awaited<ReturnType<typeof preparePair>>
+) {
+  for (const helper of [pair.initiator, pair.recipient]) {
+    await service.revealCheckNonce({
+      registrationToken: helper.registrationToken,
+      checkNonce: helper.checkNonce
     });
-    await harness.service.confirmHelper({ registrationToken: initiator.registrationToken });
-    await harness.service.confirmHelper({ registrationToken: recipient.registrationToken });
   }
-  return { ...harness, created };
+}
+
+async function prepareReadyBundle() {
+  const harness = createHarness();
+  const created = await createTwoPartBundle(harness.service);
+  const pairs = [];
+  for (let index = 0; index < created.initiatorSlots.length; index += 1) {
+    const pair = await preparePair(harness.service, created, index);
+    await revealBoth(harness.service, pair);
+    await harness.service.confirmHelper({ registrationToken: pair.initiator.registrationToken });
+    await harness.service.confirmHelper({ registrationToken: pair.recipient.registrationToken });
+    pairs.push(pair);
+  }
+  return { ...harness, created, pairs };
 }
 
 function signedMessage(bundleId: string, messageId: string, privateKey: Uint8Array) {
   return signStampCiphertextMessage({
-    version: 2,
+    version: STAMP_PROTOCOL_VERSION,
     messageId,
     conversationId: "conversation_alice_bob",
     bundleId,
@@ -522,9 +681,14 @@ function signedMessage(bundleId: string, messageId: string, privateKey: Uint8Arr
 describe("stamp relay helper setup", () => {
   it("puts only a public registration id in the QR and hashes the private token", async () => {
     const { repository, service } = createHarness();
-    const registration = await service.registerHelper({ hpkePublicKey: publicKey(1) });
+    const keys = helperKeys(1);
+    const registration = await service.registerHelper({
+      hpkePublicKey: keys.hpkePublicKey,
+      checkCommitment: keys.checkCommitment
+    });
+    expect(registration.checkCommitment).toBe(keys.checkCommitment);
     const qr = stampHelperQrPayloadSchema.parse({
-      version: 2,
+      version: STAMP_PROTOCOL_VERSION,
       registrationId: registration.registrationId
     });
     expect(JSON.stringify(qr)).not.toContain(registration.registrationToken);
@@ -539,13 +703,12 @@ describe("stamp relay helper setup", () => {
 
   it("requires the borrowed phone's six-digit approval before attachment", async () => {
     const { service } = createHarness();
-    const created = await service.createBundle({
-      conversationId: "conversation_alice_bob",
-      shareCount: 2,
-      initiatorUserId: "alice",
-      recipientUserId: "bob"
+    const created = await createTwoPartBundle(service);
+    const keys = helperKeys(1);
+    const helper = await service.registerHelper({
+      hpkePublicKey: keys.hpkePublicKey,
+      checkCommitment: keys.checkCommitment
     });
-    const helper = await service.registerHelper({ hpkePublicKey: publicKey(1) });
     await expect(
       service.attachHelper({
         bundleId: created.descriptor.bundleId,
@@ -583,35 +746,16 @@ describe("stamp relay helper setup", () => {
 
   it("lets either main phone recover its active slots through polling", async () => {
     const { service } = createHarness();
-    const created = await service.createBundle({
-      conversationId: "conversation_alice_bob",
-      shareCount: 2,
-      initiatorUserId: "alice",
-      recipientUserId: "bob"
-    });
-    const alice = await registerAndAttach(
-      service,
-      created.initiatorSlots[0]!,
-      "alice",
-      1
-    );
-    const bob = await registerAndAttach(
-      service,
-      created.recipientSlots[0]!,
-      "bob",
-      11
-    );
-    await service.publishHpkeEncapsulation({
-      registrationToken: alice.registrationToken,
-      hpkeEncapsulation: publicKey(21)
-    });
-    await service.confirmHelper({ registrationToken: alice.registrationToken });
-    await service.confirmHelper({ registrationToken: bob.registrationToken });
+    const created = await createTwoPartBundle(service);
+    const pair = await preparePair(service, created, 0);
+    await revealBoth(service, pair);
+    await service.confirmHelper({ registrationToken: pair.initiator.registrationToken });
+    await service.confirmHelper({ registrationToken: pair.recipient.registrationToken });
 
     await expect(
       service.getActiveBundle("conversation_alice_bob", "alice")
     ).resolves.toMatchObject({
-      descriptor: { bundleId: created.descriptor.bundleId },
+      descriptor: { bundleId: created.descriptor.bundleId, version: STAMP_PROTOCOL_VERSION },
       helperSlots: [{ role: "initiator" }, { role: "initiator" }],
       completedShareIndexes: [0]
     });
@@ -625,12 +769,7 @@ describe("stamp relay helper setup", () => {
 
   it("pairs helpers, rejects the recipient as HPKE sender, and blocks early confirmation", async () => {
     const { service } = createHarness();
-    const created = await service.createBundle({
-      conversationId: "conversation_alice_bob",
-      shareCount: 2,
-      initiatorUserId: "alice",
-      recipientUserId: "bob"
-    });
+    const created = await createTwoPartBundle(service);
     const alice = await registerAndAttach(service, created.initiatorSlots[0]!, "alice", 1);
     let status = await service.getHelperStatus({ registrationToken: alice.registrationToken });
     expect(status.state).toBe("waiting_for_partner");
@@ -640,25 +779,414 @@ describe("stamp relay helper setup", () => {
     const bob = await registerAndAttach(service, created.recipientSlots[0]!, "bob", 11);
     status = await service.getHelperStatus({ registrationToken: alice.registrationToken });
     expect(status.state).toBe("paired");
-    expect(status.peerHpkePublicKey).toBe(publicKey(11));
+    expect(status.peerHpkePublicKey).toBe(helperKeys(11).hpkePublicKey);
     await expect(service.publishHpkeEncapsulation({
       registrationToken: bob.registrationToken,
-      hpkeEncapsulation: publicKey(21)
+      hpkeEncapsulation: encapsulation(21)
     })).rejects.toThrow("initiating helper");
     const hpkeReady = await service.publishHpkeEncapsulation({
       registrationToken: alice.registrationToken,
-      hpkeEncapsulation: publicKey(21)
+      hpkeEncapsulation: encapsulation(21)
     });
-    expect(hpkeReady.hpkeEncapsulation).toBe(publicKey(21));
+    expect(hpkeReady.hpkeEncapsulation).toBe(encapsulation(21));
+    await revealBoth(service, { initiator: alice, recipient: bob });
     await service.confirmHelper({ registrationToken: alice.registrationToken });
     expect(
       await service.getAttachmentClaim(alice.claimId, "alice")
     ).toMatchObject({ state: "completed" });
   });
 
+  it("gives both helpers their partner's key, commitment, and nonce once revealed", async () => {
+    const { service } = createHarness();
+    const created = await createTwoPartBundle(service);
+    const pair = await preparePair(service, created, 0);
+    const aliceKeys = helperKeys(1);
+    const bobKeys = helperKeys(11);
+
+    const aliceStatus = await service.getHelperStatus({
+      registrationToken: pair.initiator.registrationToken
+    });
+    const bobStatus = await service.getHelperStatus({
+      registrationToken: pair.recipient.registrationToken
+    });
+    const sharedContext = {
+      version: STAMP_PROTOCOL_VERSION,
+      bundleId: created.descriptor.bundleId,
+      shareIndex: 0,
+      shareCount: 2
+    };
+    expect(aliceStatus).toMatchObject({
+      version: STAMP_PROTOCOL_VERSION,
+      state: "paired",
+      role: "initiator",
+      shareContext: sharedContext,
+      ownHpkePublicKey: aliceKeys.hpkePublicKey,
+      peerHpkePublicKey: bobKeys.hpkePublicKey,
+      peerCheckCommitment: bobKeys.checkCommitment,
+      hpkeEncapsulation: encapsulation(21),
+      peerCheckNonce: null,
+      ownCheckNonceRevealed: false
+    });
+    expect(bobStatus).toMatchObject({
+      state: "paired",
+      role: "recipient",
+      shareContext: sharedContext,
+      ownHpkePublicKey: bobKeys.hpkePublicKey,
+      peerHpkePublicKey: aliceKeys.hpkePublicKey,
+      peerCheckCommitment: aliceKeys.checkCommitment,
+      hpkeEncapsulation: encapsulation(21),
+      peerCheckNonce: null,
+      ownCheckNonceRevealed: false
+    });
+
+    const revealed = await service.revealCheckNonce({
+      registrationToken: pair.initiator.registrationToken,
+      checkNonce: aliceKeys.checkNonce
+    });
+    expect(revealed).toMatchObject({ ownCheckNonceRevealed: true, peerCheckNonce: null });
+    await expect(
+      service.getHelperStatus({ registrationToken: pair.recipient.registrationToken })
+    ).resolves.toMatchObject({
+      ownCheckNonceRevealed: false,
+      peerCheckNonce: aliceKeys.checkNonce
+    });
+  });
+
+  it("rejects a reveal before the encapsulation exists", async () => {
+    const { service } = createHarness();
+    const created = await createTwoPartBundle(service);
+    const alice = await registerAndAttach(service, created.initiatorSlots[0]!, "alice", 1);
+    await expect(
+      service.revealCheckNonce({
+        registrationToken: alice.registrationToken,
+        checkNonce: alice.checkNonce
+      })
+    ).rejects.toMatchObject({ statusCode: 409 });
+    const bob = await registerAndAttach(service, created.recipientSlots[0]!, "bob", 11);
+    for (const helper of [alice, bob]) {
+      await expect(
+        service.revealCheckNonce({
+          registrationToken: helper.registrationToken,
+          checkNonce: helper.checkNonce
+        })
+      ).rejects.toMatchObject({ statusCode: 409 });
+    }
+    expect(
+      await service.getHelperStatus({ registrationToken: bob.registrationToken })
+    ).toMatchObject({ peerCheckNonce: null, ownCheckNonceRevealed: false });
+  });
+
+  it("rejects a nonce that does not open the helper's commitment", async () => {
+    const { service } = createHarness();
+    const created = await createTwoPartBundle(service);
+    const { initiator } = await preparePair(service, created, 0);
+    await expect(
+      service.revealCheckNonce({
+        registrationToken: initiator.registrationToken,
+        checkNonce: helperKeys(2).checkNonce
+      })
+    ).rejects.toMatchObject({ statusCode: 400 });
+    expect(
+      await service.getHelperStatus({ registrationToken: initiator.registrationToken })
+    ).toMatchObject({ ownCheckNonceRevealed: false });
+  });
+
+  it("accepts the same nonce again but never a different one", async () => {
+    const { repository, service } = createHarness();
+    const created = await createTwoPartBundle(service);
+    const { initiator } = await preparePair(service, created, 0);
+    const request = {
+      registrationToken: initiator.registrationToken,
+      checkNonce: initiator.checkNonce
+    };
+    const first = await service.revealCheckNonce(request);
+    await expect(service.revealCheckNonce(request)).resolves.toEqual(first);
+    await expect(
+      service.revealCheckNonce({ ...request, checkNonce: helperKeys(3).checkNonce })
+    ).rejects.toMatchObject({ statusCode: 400 });
+    // Below the commitment check, the repository also refuses to replace it.
+    const tokenHash = createHash("sha256")
+      .update(initiator.registrationToken)
+      .digest("hex");
+    await expect(
+      repository.revealCheckNonce(tokenHash, helperKeys(3).checkNonce, NOW_MS)
+    ).resolves.toBeNull();
+    expect(
+      [...repository.registrations.values()].find(
+        (item) => item.registrationId === initiator.registrationId
+      )!.checkNonce
+    ).toBe(initiator.checkNonce);
+  });
+
+  it("blocks confirmation until both helpers reveal their checks", async () => {
+    const { service } = createHarness();
+    const created = await createTwoPartBundle(service);
+    const pair = await preparePair(service, created, 0);
+    const confirmBoth = async () => {
+      for (const helper of [pair.initiator, pair.recipient]) {
+        await expect(
+          service.confirmHelper({ registrationToken: helper.registrationToken })
+        ).rejects.toThrow("reveal their checks");
+      }
+    };
+    await confirmBoth();
+    await service.revealCheckNonce({
+      registrationToken: pair.initiator.registrationToken,
+      checkNonce: pair.initiator.checkNonce
+    });
+    await confirmBoth();
+    await service.revealCheckNonce({
+      registrationToken: pair.recipient.registrationToken,
+      checkNonce: pair.recipient.checkNonce
+    });
+    const confirmed = await service.confirmHelper({
+      registrationToken: pair.recipient.registrationToken
+    });
+    expect(confirmed.helper).toMatchObject({ ownConfirmed: true });
+  });
+
+  it("fails the whole bundle for every helper when one helper aborts", async () => {
+    const { service } = createHarness();
+    const created = await createTwoPartBundle(service);
+    const first = await preparePair(service, created, 0);
+    await revealBoth(service, first);
+    await service.confirmHelper({ registrationToken: first.initiator.registrationToken });
+    const secondInitiator = await registerAndAttach(
+      service, created.initiatorSlots[1]!, "alice", 2
+    );
+    const secondRecipient = await registerAndAttach(
+      service, created.recipientSlots[1]!, "bob", 12
+    );
+    const helpers = [first.initiator, first.recipient, secondInitiator, secondRecipient];
+
+    const aborted = await service.abortHelper({
+      registrationToken: secondRecipient.registrationToken,
+      reason: "check_mismatch"
+    });
+    expect(aborted.helper.state).toBe("failed");
+    expect(aborted.bundle.state).toBe("failed");
+    for (const helper of helpers) {
+      await expect(
+        service.getHelperStatus({ registrationToken: helper.registrationToken })
+      ).resolves.toMatchObject({ state: "failed" });
+    }
+    await expect(
+      service.abortHelper({
+        registrationToken: first.initiator.registrationToken,
+        reason: "cancelled"
+      })
+    ).resolves.toMatchObject({ helper: { state: "failed" } });
+    await expect(
+      service.confirmHelper({ registrationToken: first.recipient.registrationToken })
+    ).rejects.toMatchObject({ statusCode: 409 });
+    await expect(
+      service.publishHpkeEncapsulation({
+        registrationToken: secondInitiator.registrationToken,
+        hpkeEncapsulation: encapsulation(22)
+      })
+    ).rejects.toMatchObject({ statusCode: 409 });
+    await expect(
+      service.getActiveBundle("conversation_alice_bob", "alice")
+    ).resolves.toBeNull();
+  });
+
+  it("refuses to abort a bundle that is ready or a helper that is not attached", async () => {
+    const { service, created, pairs } = await prepareReadyBundle();
+    await expect(
+      service.abortHelper({
+        registrationToken: pairs[1]!.recipient.registrationToken,
+        reason: "cancelled"
+      })
+    ).rejects.toMatchObject({ statusCode: 409 });
+    expect((await service.getBundle(created.descriptor.bundleId, "alice")).state).toBe("ready");
+
+    const loose = await service.registerHelper({
+      hpkePublicKey: helperKeys(40).hpkePublicKey,
+      checkCommitment: helperKeys(40).checkCommitment
+    });
+    await expect(
+      service.abortHelper({ registrationToken: loose.registrationToken, reason: "cancelled" })
+    ).rejects.toMatchObject({ statusCode: 409 });
+  });
+
   it("becomes ready only after both ends of every pair confirm", async () => {
     const { service, created } = await prepareReadyBundle();
     expect((await service.getBundle(created.descriptor.bundleId, "alice")).state).toBe("ready");
+  });
+
+  it("rejects requests shaped for protocol v2", async () => {
+    const { service } = createHarness();
+    const oldKey = base64(new Uint8Array(32).fill(1));
+    const keys = helperKeys(1);
+    await expect(
+      service.registerHelper({ hpkePublicKey: oldKey } as never)
+    ).rejects.toThrow();
+    await expect(
+      service.registerHelper({ hpkePublicKey: keys.hpkePublicKey } as never)
+    ).rejects.toThrow();
+    await expect(
+      service.registerHelper({ hpkePublicKey: oldKey, checkCommitment: keys.checkCommitment })
+    ).rejects.toThrow();
+    await expect(
+      service.registerHelper({
+        hpkePublicKey: keys.hpkePublicKey,
+        checkCommitment: keys.checkCommitment,
+        version: 2
+      } as never)
+    ).rejects.toThrow();
+    expect(() =>
+      stampHelperQrPayloadSchema.parse({ version: 2, registrationId: "sth_test_0" })
+    ).toThrow();
+
+    const created = await createTwoPartBundle(service);
+    const { initiator } = await preparePair(service, created, 0);
+    await expect(
+      service.publishHpkeEncapsulation({
+        registrationToken: initiator.registrationToken,
+        hpkeEncapsulation: oldKey
+      })
+    ).rejects.toThrow();
+    await expect(
+      service.revealCheckNonce({
+        registrationToken: initiator.registrationToken,
+        checkNonce: base64(new Uint8Array(16).fill(1))
+      })
+    ).rejects.toThrow();
+    await expect(
+      service.abortHelper({
+        registrationToken: initiator.registrationToken,
+        reason: "bored"
+      } as never)
+    ).rejects.toThrow();
+
+    const privateKey = new Uint8Array(32).fill(5);
+    const signingPublicKey = base64(ed25519.getPublicKey(privateKey));
+    const message = signedMessage(created.descriptor.bundleId, "message_v2_001", privateKey);
+    await expect(
+      service.acceptMessage(
+        { ...message, version: 2 } as unknown as SignedStampCiphertextMessage,
+        ALICE_AUTH,
+        signingPublicKey
+      )
+    ).rejects.toThrow();
+  });
+});
+
+describe("real helper phones through the relay", () => {
+  type Phone = {
+    pairing: HelperPairing;
+    registrationToken: string;
+    lastAction: PairingAction | null;
+  };
+
+  async function attachPhone(
+    service: StampService,
+    slot: StampHelperSlot,
+    userId: string,
+    linkCode: string
+  ): Promise<Phone> {
+    const session = await HelperCryptoSession.create();
+    const registration = await service.registerHelper({
+      hpkePublicKey: base64(session.publicKey),
+      checkCommitment: base64(session.checkCommitment)
+    });
+    await service.attachHelper(
+      {
+        bundleId: slot.bundleId,
+        pairId: slot.pairId,
+        registrationId: registration.registrationId,
+        linkCode
+      },
+      userId
+    );
+    await service.approveAttachmentClaim({
+      registrationToken: registration.registrationToken,
+      linkCode
+    });
+    return {
+      pairing: new HelperPairing(session),
+      registrationToken: registration.registrationToken,
+      lastAction: null
+    };
+  }
+
+  /** One poll of the relay, then whatever the phone asks to send. */
+  async function step(service: StampService, phone: Phone): Promise<PairingAction> {
+    const status = await service.getHelperStatus({
+      registrationToken: phone.registrationToken
+    });
+    const action = await phone.pairing.observe(status, NOW_MS);
+    if (action.type === "publish_encapsulation") {
+      await service.publishHpkeEncapsulation({
+        registrationToken: phone.registrationToken,
+        hpkeEncapsulation: action.hpkeEncapsulation
+      });
+      phone.pairing.markEncapsulationPublished();
+    } else if (action.type === "reveal_check_nonce") {
+      await service.revealCheckNonce({
+        registrationToken: phone.registrationToken,
+        checkNonce: action.checkNonce
+      });
+      phone.pairing.markCheckNonceRevealed();
+    }
+    phone.lastAction = action;
+    return action;
+  }
+
+  async function runUntilCodes(service: StampService, phones: Phone[]) {
+    for (let round = 0; round < 10; round += 1) {
+      for (const phone of phones) {
+        const action = await step(service, phone);
+        if (action.type === "failed") {
+          throw new Error(action.detail);
+        }
+      }
+      if (phones.every((phone) => phone.lastAction?.type === "compare_codes")) {
+        return phones.map((phone) =>
+          phone.lastAction?.type === "compare_codes" ? phone.lastAction.checkCode : ""
+        );
+      }
+    }
+    throw new Error("The phones never reached the check codes");
+  }
+
+  it("brings both phones to the same check code and the same 26 numbers", async () => {
+    const { service } = createHarness();
+    const created = await createTwoPartBundle(service);
+    const alice = await attachPhone(service, created.initiatorSlots[0]!, "alice", "111111");
+    const bob = await attachPhone(service, created.recipientSlots[0]!, "bob", "222222");
+
+    const [aliceCode, bobCode] = await runUntilCodes(service, [alice, bob]);
+    expect(aliceCode).toMatch(/^\d{6}$/);
+    expect(aliceCode).toBe(bobCode);
+
+    const aliceResult = alice.pairing.checkTypedCode(bobCode!);
+    const bobResult = bob.pairing.checkTypedCode(aliceCode!);
+    expect(aliceResult.result).toBe("match");
+    expect(bobResult).toEqual(aliceResult);
+
+    for (const phone of [alice, bob]) {
+      await service.confirmHelper({ registrationToken: phone.registrationToken });
+    }
+    for (const phone of [alice, bob]) {
+      const action = await step(service, phone);
+      expect(action.type).toBe("compare_codes");
+    }
+  });
+
+  it("stops the partner phone after a code mismatch abort", async () => {
+    const { service } = createHarness();
+    const created = await createTwoPartBundle(service);
+    const alice = await attachPhone(service, created.initiatorSlots[0]!, "alice", "333333");
+    const bob = await attachPhone(service, created.recipientSlots[0]!, "bob", "444444");
+    await runUntilCodes(service, [alice, bob]);
+
+    await service.abortHelper({
+      registrationToken: bob.registrationToken,
+      reason: "check_mismatch"
+    });
+    const action = await step(service, alice);
+    expect(action).toMatchObject({ type: "failed", failure: "stamp_failed" });
   });
 });
 

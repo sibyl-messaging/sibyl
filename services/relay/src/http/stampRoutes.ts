@@ -1,9 +1,11 @@
 import {
+  abortStampHelperRequestSchema,
   approveStampHelperClaimRequestSchema,
   attachStampHelperRequestSchema,
   createStampBundleRequestSchema,
   publishStampHelperEncapsulationRequestSchema,
   registerStampHelperRequestSchema,
+  revealStampHelperCheckNonceRequestSchema,
   signedStampCiphertextMessageSchema,
   stampHelperCapabilityRequestSchema
 } from "@sibyl/protocol";
@@ -171,6 +173,33 @@ export async function registerStampRoutes(
       event
     );
     return confirmed.helper;
+  });
+
+  app.post("/v2/stamp-helpers/reveal", async (request) => {
+    const body = revealStampHelperCheckNonceRequestSchema.parse(request.body);
+    return services.stampService.revealCheckNonce(body);
+  });
+
+  app.post("/v2/stamp-helpers/abort", async (request) => {
+    const body = abortStampHelperRequestSchema.parse(request.body);
+    const aborted = await services.stampService.abortHelper(body);
+    const event = {
+      descriptor: aborted.bundle,
+      pairId: aborted.helper.pairId,
+      shareIndex: aborted.helper.shareIndex,
+      pairState: aborted.helper.state
+    };
+    wsHub.sendToUser(
+      aborted.bundle.initiatorUserId,
+      "stamp.bundle.updated",
+      event
+    );
+    wsHub.sendToUser(
+      aborted.bundle.recipientUserId,
+      "stamp.bundle.updated",
+      event
+    );
+    return aborted.helper;
   });
 
   app.post("/v2/stamp-messages", async (request, reply) => {

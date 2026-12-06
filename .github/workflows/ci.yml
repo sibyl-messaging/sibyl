@@ -59,3 +59,24 @@ jobs:
 
       - name: Build active applications
         run: npm run build
+
+      # Runs the whole stamp flow against a real relay: once honestly, and once
+      # with a relay that swaps borrowed-phone keys, which must be caught.
+      - name: Run stamp end-to-end checks
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/sibyl_test
+          JWT_SECRET: ci-only-secret-for-end-to-end-checks-0123456789
+          HOST: 127.0.0.1
+          PORT: 8080
+        run: |
+          node services/relay/dist/index.js > relay.log 2>&1 &
+          for attempt in $(seq 1 30); do
+            curl -sf http://127.0.0.1:8080/health > /dev/null && break
+            sleep 1
+          done
+          node scripts/e2e-stamps.mjs
+          node scripts/e2e-stamps.mjs --mitm
+
+      - name: Show relay log
+        if: failure()
+        run: cat relay.log || true

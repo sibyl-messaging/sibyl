@@ -2,15 +2,25 @@ import {
   registeredStampHelperSchema,
   stampHelperStatusSchema,
   type RegisteredStampHelper,
+  type StampHelperAbortReason,
   type StampHelperStatus
 } from "@sibyl/protocol";
+
+export class HelperRelayError extends Error {
+  constructor(readonly status: number) {
+    super(`The helper connection failed (${status})`);
+  }
+}
 
 export class HelperRelayClient {
   constructor(private readonly relayUrl: string) {}
 
-  async register(hpkePublicKey: string): Promise<RegisteredStampHelper> {
+  async register(
+    hpkePublicKey: string,
+    checkCommitment: string
+  ): Promise<RegisteredStampHelper> {
     return registeredStampHelperSchema.parse(
-      await this.post("/v2/stamp-helpers/register", { hpkePublicKey })
+      await this.post("/v2/stamp-helpers/register", { hpkePublicKey, checkCommitment })
     );
   }
 
@@ -20,15 +30,9 @@ export class HelperRelayClient {
     );
   }
 
-  async approve(
-    registrationToken: string,
-    linkCode: string
-  ): Promise<StampHelperStatus> {
+  async approve(registrationToken: string, linkCode: string): Promise<StampHelperStatus> {
     return stampHelperStatusSchema.parse(
-      await this.post("/v2/stamp-helpers/approve", {
-        registrationToken,
-        linkCode
-      })
+      await this.post("/v2/stamp-helpers/approve", { registrationToken, linkCode })
     );
   }
 
@@ -44,6 +48,19 @@ export class HelperRelayClient {
     );
   }
 
+  async revealCheckNonce(
+    registrationToken: string,
+    checkNonce: string
+  ): Promise<StampHelperStatus> {
+    return stampHelperStatusSchema.parse(
+      await this.post("/v2/stamp-helpers/reveal", { registrationToken, checkNonce })
+    );
+  }
+
+  async abort(registrationToken: string, reason: StampHelperAbortReason): Promise<void> {
+    await this.post("/v2/stamp-helpers/abort", { registrationToken, reason });
+  }
+
   async confirm(registrationToken: string): Promise<StampHelperStatus> {
     return stampHelperStatusSchema.parse(
       await this.post("/v2/stamp-helpers/confirm", { registrationToken })
@@ -57,7 +74,7 @@ export class HelperRelayClient {
       body: JSON.stringify(body)
     });
     if (!response.ok) {
-      throw new Error(`The helper connection failed (${response.status})`);
+      throw new HelperRelayError(response.status);
     }
     return response.json();
   }

@@ -1,6 +1,10 @@
 import { z } from "zod";
 
 import {
+  CHECK_COMMITMENT_BYTES,
+  CHECK_NONCE_BYTES,
+  HELPER_ENCAPSULATION_BYTES,
+  HELPER_PUBLIC_KEY_BYTES,
   STAMP_LENGTH,
   STAMP_MAX_SHARE_COUNT,
   STAMP_MIN_SHARE_COUNT,
@@ -23,6 +27,11 @@ export const stampShareContextSchema = z
     initiatorUserId: identifierSchema,
     recipientUserId: identifierSchema,
     shareIndex: z.number().int().min(0).max(STAMP_MAX_SHARE_COUNT - 1),
+    shareCount: z
+      .number()
+      .int()
+      .min(STAMP_MIN_SHARE_COUNT)
+      .max(STAMP_MAX_SHARE_COUNT),
     bundleSequence: z.number().int().nonnegative()
   })
   .strict();
@@ -75,6 +84,18 @@ export type StampHelperPairState = z.infer<
 >;
 
 const base64ValueSchema = z.string().regex(/^[A-Za-z0-9+/]+={0,2}$/);
+
+/** Base64 text that can only decode to exactly `byteLength` bytes. */
+export function base64OfLengthSchema(byteLength: number) {
+  return base64ValueSchema.length(4 * Math.ceil(byteLength / 3));
+}
+
+export const helperPublicKeySchema = base64OfLengthSchema(HELPER_PUBLIC_KEY_BYTES);
+export const helperEncapsulationSchema = base64OfLengthSchema(
+  HELPER_ENCAPSULATION_BYTES
+);
+export const checkCommitmentSchema = base64OfLengthSchema(CHECK_COMMITMENT_BYTES);
+export const checkNonceSchema = base64OfLengthSchema(CHECK_NONCE_BYTES);
 const capabilityTokenSchema = z.string().regex(/^[A-Za-z0-9_-]{40,200}$/);
 export const stampHelperLinkCodeSchema = z.string().regex(/^\d{6}$/);
 
@@ -120,7 +141,8 @@ export type StampBundleSetup = z.infer<typeof stampBundleSetupSchema>;
 
 export const registerStampHelperRequestSchema = z
   .object({
-    hpkePublicKey: base64ValueSchema
+    hpkePublicKey: helperPublicKeySchema,
+    checkCommitment: checkCommitmentSchema
   })
   .strict();
 
@@ -133,7 +155,8 @@ export const registeredStampHelperSchema = z
     version: z.literal(STAMP_PROTOCOL_VERSION),
     registrationId: identifierSchema,
     registrationToken: capabilityTokenSchema,
-    hpkePublicKey: base64ValueSchema,
+    hpkePublicKey: helperPublicKeySchema,
+    checkCommitment: checkCommitmentSchema,
     expiresAtMs: z.number().int().positive()
   })
   .strict();
@@ -213,12 +236,41 @@ export type StampHelperCapabilityRequest = z.infer<
 export const publishStampHelperEncapsulationRequestSchema = z
   .object({
     registrationToken: capabilityTokenSchema,
-    hpkeEncapsulation: base64ValueSchema
+    hpkeEncapsulation: helperEncapsulationSchema
   })
   .strict();
 
 export type PublishStampHelperEncapsulationRequest = z.infer<
   typeof publishStampHelperEncapsulationRequestSchema
+>;
+
+export const revealStampHelperCheckNonceRequestSchema = z
+  .object({
+    registrationToken: capabilityTokenSchema,
+    checkNonce: checkNonceSchema
+  })
+  .strict();
+
+export type RevealStampHelperCheckNonceRequest = z.infer<
+  typeof revealStampHelperCheckNonceRequestSchema
+>;
+
+export const stampHelperAbortReasonSchema = z.enum([
+  "check_mismatch",
+  "tampered",
+  "cancelled"
+]);
+export type StampHelperAbortReason = z.infer<typeof stampHelperAbortReasonSchema>;
+
+export const abortStampHelperRequestSchema = z
+  .object({
+    registrationToken: capabilityTokenSchema,
+    reason: stampHelperAbortReasonSchema
+  })
+  .strict();
+
+export type AbortStampHelperRequest = z.infer<
+  typeof abortStampHelperRequestSchema
 >;
 
 export const stampHelperStatusSchema = z
@@ -230,7 +282,8 @@ export const stampHelperStatusSchema = z
       "waiting_for_code",
       "waiting_for_partner",
       "paired",
-      "confirmed"
+      "confirmed",
+      "failed"
     ]),
     pairId: identifierSchema.nullable(),
     bundleId: identifierSchema.nullable(),
@@ -242,9 +295,12 @@ export const stampHelperStatusSchema = z
       .nullable(),
     role: stampHelperRoleSchema.nullable(),
     shareContext: stampShareContextSchema.nullable(),
-    ownHpkePublicKey: base64ValueSchema,
-    peerHpkePublicKey: base64ValueSchema.nullable(),
-    hpkeEncapsulation: base64ValueSchema.nullable(),
+    ownHpkePublicKey: helperPublicKeySchema.nullable(),
+    peerHpkePublicKey: helperPublicKeySchema.nullable(),
+    hpkeEncapsulation: helperEncapsulationSchema.nullable(),
+    peerCheckCommitment: checkCommitmentSchema.nullable(),
+    peerCheckNonce: checkNonceSchema.nullable(),
+    ownCheckNonceRevealed: z.boolean(),
     ownConfirmed: z.boolean(),
     peerConfirmed: z.boolean(),
     expiresAtMs: z.number().int().positive()

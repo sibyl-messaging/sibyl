@@ -1,13 +1,21 @@
 import QRCode from "qrcode";
 import {
+  STAMP_PROTOCOL_VERSION,
+  bytesToBase64,
+  formatCheckCode,
   formatPublicStampLabel,
   stampHelperQrPayloadSchema,
   type RegisteredStampHelper,
   type StampShare
 } from "@sibyl/protocol";
+import {
+  HelperCryptoSession,
+  HelperPairing,
+  type PairingAction,
+  type PairingFailure
+} from "@sibyl/protocol/helper";
 
-import { HelperCryptoSession } from "./helperCrypto.js";
-import { HelperRelayClient } from "./relayClient.js";
+import { HelperRelayClient, HelperRelayError } from "./relayClient.js";
 import "./style.css";
 
 const POLL_INTERVAL_MS = 1_500;
@@ -21,14 +29,29 @@ if (!appElement) {
 }
 const app: HTMLDivElement = appElement;
 
+type HelperScreen =
+  | "starting"
+  | "qr"
+  | "code"
+  | "partner"
+  | "exchange"
+  | "compare"
+  | "numbers"
+  | "status"
+  | "done"
+  | "stopped"
+  | "error";
+
 let cryptoSession: HelperCryptoSession | null = null;
+let pairing: HelperPairing | null = null;
 let registration: RegisteredStampHelper | null = null;
-let ownPublicKey: string | null = null;
-let stamp: StampShare | null = null;
+let stamps: StampShare[] | null = null;
+let currentLabel: string | null = null;
 let pollTimer: number | null = null;
 let stopped = false;
 let networkFailures = 0;
 let codePromptVisible = false;
+let screen: HelperScreen = "starting";
 
 const mode = new URLSearchParams(window.location.search).get("mode");
 
@@ -189,19 +212,27 @@ async function start(): Promise<void> {
   stopped = false;
   networkFailures = 0;
   codePromptVisible = false;
+  screen = "starting";
   renderStatus("Preparing this phone…", "Keep this page open.");
 
   try {
     if (!window.isSecureContext || !crypto?.subtle) {
       throw new Error("Open this page using a secure HTTPS link");
     }
-    cryptoSession = await HelperCryptoSession.create();
-    ownPublicKey = await cryptoSession.publicKeyBase64();
-    registration = await relay.register(ownPublicKey);
-    if (registration.hpkePublicKey !== ownPublicKey) {
-      throw new Error("The helper key was changed during registration");
+    const session = await HelperCryptoSession.create();
+    const ownPublicKey = bytesToBase64(session.publicKey);
+    const ownCommitment = bytesToBase64(session.checkCommitment);
+    cryptoSession = session;
+    registration = await relay.register(ownPublicKey, ownCommitment);
+    if (
+      registration.hpkePublicKey !== ownPublicKey ||
+      registration.checkCommitment !== ownCommitment
+    ) {
+      throw new Error("This phone's key was changed during registration");
     }
+    pairing = new HelperPairing(session);
     await renderQr(registration.registrationId);
+    screen = "qr";
     schedulePoll(0);
   } catch (error) {
     fail(error);
@@ -209,62 +240,21 @@ async function start(): Promise<void> {
 }
 
 async function poll(): Promise<void> {
-  if (stopped || !registration || stamp) return;
+  if (stopped || !registration || !pairing) return;
+  const token = registration.registrationToken;
   try {
-    const status = await relay.status(registration.registrationToken);
+    const status = await relay.status(token);
     networkFailures = 0;
-    if (!ownPublicKey || status.ownHpkePublicKey !== ownPublicKey) {
-      throw new Error("The helper key changed while connecting");
-    }
-    if (Date.now() >= status.expiresAtMs) {
-      throw new Error("This paper stamp setup expired");
-    }
-
-    if (status.state === "waiting_for_scan") {
-      schedulePoll();
-      return;
-    }
-    if (status.state === "waiting_for_code") {
-      if (!codePromptVisible) renderLinkCode();
-      return;
-    }
-    if (status.state === "waiting_for_partner") {
-      renderWaitingForPartner(status.shareIndex);
-      schedulePoll();
-      return;
-    }
-    if (
-      !cryptoSession ||
-      !status.role ||
-      !status.shareContext ||
-      status.shareIndex === null
-    ) {
-      throw new Error("This helper session is incomplete");
-    }
-
-    if (status.role === "initiator") {
-      renderStatus("Making the paper stamp…", "This stays on the borrowed phones.");
-      const result = await cryptoSession.deriveAsInitiator(status);
-      await relay.publishEncapsulation(
-        registration.registrationToken,
-        result.hpkeEncapsulation
-      );
-      stamp = result.stamp;
-      renderPhoneAwayCheck(stamp, status.shareContext.bundleId, status.shareIndex);
-      return;
-    }
-
-    if (!status.hpkeEncapsulation) {
-      renderStatus("Both phones are connected.", "Making the paper stamp…");
-      schedulePoll();
-      return;
-    }
-    stamp = await cryptoSession.deriveAsRecipient(status);
-    renderPhoneAwayCheck(stamp, status.shareContext.bundleId, status.shareIndex);
+    if (stopped || !pairing) return;
+    const action = await pairing.observe(status, Date.now());
+    await handleAction(action, token, status.shareIndex);
   } catch (error) {
     if (isNetworkError(error) && networkFailures < MAX_NETWORK_FAILURES) {
       networkFailures += 1;
-      renderStatus("Connection paused.", "Trying again…");
+      if (!pairing?.isReleased && screen !== "compare") {
+        renderStatus("Connection paused.", "Trying again…");
+        screen = "status";
+      }
       schedulePoll();
       return;
     }
@@ -272,8 +262,78 @@ async function poll(): Promise<void> {
   }
 }
 
+async function handleAction(
+  action: PairingAction,
+  token: string,
+  shareIndex: number | null
+): Promise<void> {
+  switch (action.type) {
+    case "wait":
+      if (action.stage === "code") {
+        if (!codePromptVisible) renderLinkCode();
+        return;
+      }
+      if (action.stage === "partner") {
+        if (screen !== "partner") {
+          renderWaitingForPartner(shareIndex);
+          screen = "partner";
+        }
+      } else if (action.stage === "exchange" || action.stage === "partner_check") {
+        if (screen !== "exchange") {
+          renderStatus("Both phones are linked.", "Making the check code…");
+          screen = "exchange";
+        }
+      }
+      schedulePoll();
+      return;
+    case "publish_encapsulation":
+      await relay.publishEncapsulation(token, action.hpkeEncapsulation);
+      pairing?.markEncapsulationPublished();
+      schedulePoll(0);
+      return;
+    case "reveal_check_nonce":
+      await relay.revealCheckNonce(token, action.checkNonce);
+      pairing?.markCheckNonceRevealed();
+      schedulePoll(0);
+      return;
+    case "compare_codes":
+      // Keep polling while the codes are compared and the numbers are shown,
+      // so this phone stops at once if the other side stops the stamp.
+      if (!pairing?.isReleased && screen !== "compare") {
+        renderCheckCode(action);
+      }
+      schedulePoll(POLL_INTERVAL_MS * 2);
+      return;
+    case "failed":
+      await stopStamp(action.failure, action.detail, token);
+      return;
+  }
+}
+
+async function stopStamp(failure: PairingFailure | "check_mismatch", detail: string, token: string): Promise<void> {
+  const label = currentLabel;
+  destroySecrets();
+  if (failure === "tampered" || failure === "check_mismatch") {
+    try {
+      await relay.abort(token, failure === "check_mismatch" ? "check_mismatch" : "tampered");
+    } catch {
+      // The page still stops. The other phones stop when their own codes fail.
+    }
+  }
+  if (failure === "expired") {
+    fail(new Error(detail));
+    return;
+  }
+  renderStop(label, failure === "check_mismatch"
+    ? "The check codes did not match. Someone may have interfered with the setup."
+    : failure === "stamp_failed"
+      ? "The other phone stopped this stamp."
+      : detail);
+}
+
 function renderLinkCode(): void {
   codePromptVisible = true;
+  screen = "code";
   app.innerHTML = pageShell(`
     <section class="step code-step" aria-labelledby="step-title">
       <p class="eyebrow">Main phone scanned</p>
@@ -324,6 +384,7 @@ async function approveLinkCode(): Promise<void> {
     input.value = "";
     codePromptVisible = false;
     renderWaitingForPartner(status.shareIndex);
+    screen = "partner";
     schedulePoll(0);
   } catch {
     button.disabled = false;
@@ -335,7 +396,7 @@ async function approveLinkCode(): Promise<void> {
 
 async function renderQr(registrationId: string): Promise<void> {
   const qrPayload = stampHelperQrPayloadSchema.parse({
-    version: 2,
+    version: STAMP_PROTOCOL_VERSION,
     registrationId
   });
   const qrUrl = await QRCode.toDataURL(JSON.stringify(qrPayload), {
@@ -371,21 +432,81 @@ function renderWaitingForPartner(shareIndex: number | null): void {
   const phoneNumber = shareIndex === null ? "matching phone" : `Phone ${shareIndex + 1}`;
   renderStatus(
     "Linked. Keep this open.",
-    `The numbers appear after the other person links ${phoneNumber}.`
+    `The check code appears after the other person links ${phoneNumber}.`
   );
+}
+
+// Each person reads their own code aloud and types the one they hear. If a
+// relay or a hacked main phone swapped keys, the codes differ.
+function renderCheckCode(action: Extract<PairingAction, { type: "compare_codes" }>): void {
+  screen = "compare";
+  currentLabel = formatPublicStampLabel(action.bundleId);
+  const part = `Part ${action.shareIndex + 1} of ${action.shareCount}`;
+  app.innerHTML = pageShell(`
+    <section class="step code-step" aria-labelledby="step-title">
+      <p class="eyebrow">${currentLabel} · ${part}</p>
+      <h1 id="step-title">Compare check codes.</h1>
+      <p class="detail">Call the other person from a phone that is not either main phone. This borrowed phone works. Read your code aloud, then type the code they read to you.</p>
+      <p class="code-label">Your code</p>
+      <div class="link-code check-code" aria-label="Your check code ${action.checkCode.split("").join(" ")}">${formatCheckCode(action.checkCode)}</div>
+      <label class="code-label" for="their-code">Their code</label>
+      <input
+        class="code-input"
+        id="their-code"
+        name="their-code"
+        type="text"
+        inputmode="numeric"
+        maxlength="7"
+        autocomplete="off"
+        aria-describedby="check-error"
+      />
+      <p class="code-error" id="check-error" aria-live="polite"></p>
+      <button class="primary-button" type="button" id="check-button">Check codes</button>
+      <p class="privacy-note">If the codes are different, someone may be interfering. Sibyl will stop this stamp.</p>
+    </section>
+  `);
+  const input = document.querySelector<HTMLInputElement>("#their-code");
+  input?.addEventListener("input", () => {
+    if (input) input.value = input.value.replace(/[^\d ]/g, "").slice(0, 7);
+  });
+  document.querySelector<HTMLButtonElement>("#check-button")?.addEventListener(
+    "click",
+    () => void submitCheckCode(action.shareIndex)
+  );
+}
+
+async function submitCheckCode(shareIndex: number): Promise<void> {
+  const input = document.querySelector<HTMLInputElement>("#their-code");
+  const error = document.querySelector<HTMLElement>("#check-error");
+  if (!pairing || !registration || !input || !error) return;
+  const result = pairing.checkTypedCode(input.value);
+  if (result.result === "incomplete") {
+    error.textContent = "Enter all six digits.";
+    input.focus();
+    return;
+  }
+  if (result.result === "retry") {
+    input.value = "";
+    error.textContent = "That code is different. Ask them to read it again, then type it once more.";
+    input.focus();
+    return;
+  }
+  if (result.result === "mismatch") {
+    await stopStamp("check_mismatch", "", registration.registrationToken);
+    return;
+  }
+  stamps = result.stamps;
+  renderPhoneAwayCheck(result.stamps[0]!, shareIndex);
 }
 
 // A hacked main phone is usually within reach during setup and can turn on its
 // camera or microphone. The numbers stay hidden until the person confirms it
 // is out of sight.
-function renderPhoneAwayCheck(
-  values: StampShare,
-  bundleId: string,
-  shareIndex: number
-): void {
+function renderPhoneAwayCheck(values: StampShare, shareIndex: number): void {
+  screen = "numbers";
   app.innerHTML = pageShell(`
     <section class="step" aria-labelledby="step-title">
-      <p class="eyebrow">Before the numbers appear</p>
+      <p class="eyebrow">Codes match</p>
       <h1 id="step-title">Put your main phone away.</h1>
       <p class="detail">Put it face down in a bag or another room. If it is hacked, its camera could see this screen and your paper.</p>
       <button class="primary-button" type="button" id="phone-away-button">It’s away. Show the numbers</button>
@@ -393,16 +514,11 @@ function renderPhoneAwayCheck(
   `);
   document.querySelector<HTMLButtonElement>("#phone-away-button")?.addEventListener(
     "click",
-    () => renderStamp(values, bundleId, shareIndex)
+    () => renderStamp(values, shareIndex)
   );
 }
 
-function renderStamp(
-  values: StampShare,
-  bundleId: string,
-  shareIndex: number
-): void {
-  const stampLabel = formatPublicStampLabel(bundleId);
+function renderStamp(values: StampShare, shareIndex: number): void {
   const rows = Array.from({ length: 13 }, (_, index) => {
     const secondIndex = index + 13;
     return `<div class="stamp-row">
@@ -412,9 +528,9 @@ function renderStamp(
   }).join("");
   app.innerHTML = pageShell(`
     <section class="step stamp-step" aria-labelledby="step-title">
-      <p class="eyebrow">${stampLabel} · Part ${shareIndex + 1}</p>
+      <p class="eyebrow">${currentLabel} · Part ${shareIndex + 1}</p>
       <h1 id="step-title">Copy these 26 numbers.</h1>
-      <p class="detail">First write “${stampLabel} · Part ${shareIndex + 1}.” Then copy the numbers.</p>
+      <p class="detail">First write “${currentLabel} · Part ${shareIndex + 1}.” Then copy the numbers.</p>
       <div class="paper-strip" aria-label="Your 26 paper stamp numbers">${rows}</div>
       <button class="primary-button" type="button" id="copied-button">I copied all 26</button>
       <p class="privacy-note">Do not photograph this screen.</p>
@@ -429,13 +545,26 @@ function renderStamp(
 async function confirmCopied(): Promise<void> {
   const button = document.querySelector<HTMLButtonElement>("#copied-button");
   if (!registration || !button) return;
+  const token = registration.registrationToken;
   button.disabled = true;
   button.textContent = "Finishing…";
   try {
-    await relay.confirm(registration.registrationToken);
+    await relay.confirm(token);
     destroySecrets();
     renderDone();
   } catch (error) {
+    if (error instanceof HelperRelayError && error.status === 409) {
+      // The stamp may have been stopped by the other side meanwhile.
+      try {
+        const status = await relay.status(token);
+        if (status.state === "failed") {
+          await stopStamp("stamp_failed", "", token);
+          return;
+        }
+      } catch {
+        // Fall through to the retry button.
+      }
+    }
     button.disabled = false;
     button.textContent = "Try finishing again";
     const message = document.querySelector(".privacy-note");
@@ -444,6 +573,7 @@ async function confirmCopied(): Promise<void> {
 }
 
 function renderDone(): void {
+  screen = "done";
   app.innerHTML = pageShell(`
     <section class="step done-step" aria-labelledby="step-title" aria-live="polite">
       <div class="done-mark" aria-hidden="true">✓</div>
@@ -454,8 +584,23 @@ function renderDone(): void {
   `);
 }
 
+function renderStop(label: string | null, reason: string): void {
+  screen = "stopped";
+  const stampName = label ?? "this stamp";
+  app.innerHTML = pageShell(`
+    <section class="step error-step" aria-labelledby="step-title" aria-live="assertive">
+      <p class="eyebrow">Stamp stopped</p>
+      <h1 id="step-title">Don’t use ${escapeHtml(stampName)}.</h1>
+      <p class="detail">${escapeHtml(reason)}</p>
+      <p class="detail">If you already wrote any part of ${escapeHtml(stampName)}, cross it all out. Tell the other person to do the same. Make a new stamp later.</p>
+      <a class="secondary-button button-link" href="./">Back to home</a>
+    </section>
+  `);
+}
+
 function fail(error: unknown): void {
   destroySecrets();
+  screen = "error";
   app.innerHTML = pageShell(`
     <section class="step error-step" aria-labelledby="step-title" aria-live="assertive">
       <p class="eyebrow">Couldn’t finish</p>
@@ -474,11 +619,12 @@ function destroySecrets(): void {
   stopped = true;
   if (pollTimer !== null) window.clearTimeout(pollTimer);
   pollTimer = null;
-  if (stamp) stamp.fill(0);
-  stamp = null;
+  for (const values of stamps ?? []) values.fill(0);
+  stamps = null;
+  pairing?.destroy();
+  pairing = null;
   cryptoSession?.destroy();
   cryptoSession = null;
-  ownPublicKey = null;
   registration = null;
   codePromptVisible = false;
 }
@@ -506,7 +652,7 @@ function stampEntry(index: number, value: number): string {
 
 function isNetworkError(error: unknown): boolean {
   return error instanceof TypeError ||
-    (error instanceof Error && /connection failed \(5\d\d\)/.test(error.message));
+    (error instanceof HelperRelayError && error.status >= 500);
 }
 
 function friendlyError(error: unknown): string {

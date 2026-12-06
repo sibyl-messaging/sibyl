@@ -10,15 +10,19 @@ export function encodeStampShareContext(
   input: StampShareContext
 ): Uint8Array {
   const context = stampShareContextSchema.parse(input);
+  if (context.shareIndex >= context.shareCount) {
+    throw new Error("Share index must be smaller than the share count");
+  }
   return utf8ToBytes(
     JSON.stringify([
-      "sibyl/stamp-share-context/v2",
+      "sibyl/stamp-share-context/v3",
       ["version", context.version],
       ["sessionId", context.sessionId],
       ["bundleId", context.bundleId],
       ["initiatorUserId", context.initiatorUserId],
       ["recipientUserId", context.recipientUserId],
       ["shareIndex", context.shareIndex],
+      ["shareCount", context.shareCount],
       ["bundleSequence", context.bundleSequence]
     ])
   );
@@ -30,7 +34,7 @@ export function encodeStampCiphertextMessageForSigning(
   const message = unsignedStampCiphertextMessageSchema.parse(input);
   return utf8ToBytes(
     JSON.stringify([
-      "sibyl/stamp-ciphertext-message/v2",
+      "sibyl/stamp-ciphertext-message/v3",
       ["version", message.version],
       ["messageId", message.messageId],
       ["conversationId", message.conversationId],
