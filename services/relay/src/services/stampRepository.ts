@@ -395,6 +395,22 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
+      // Like confirmHelper: helper changes to one bundle run one at a time, so
+      // when both people approve the same pair together, the second approval
+      // sees the first and marks the pair paired. Always lock the bundle first.
+      await client.query(
+        `SELECT bundle.id
+         FROM stamp_helper_attachment_claims claim
+         JOIN stamp_helper_registrations registration
+           ON registration.id = claim.registration_id
+         JOIN stamp_helper_pairs pair ON pair.id = claim.pair_id
+         JOIN stamp_bundles bundle ON bundle.id = pair.bundle_id
+         WHERE registration.access_token_hash = $1
+           AND claim.link_code_hash = $2
+           AND claim.approved_at IS NULL
+         FOR UPDATE OF bundle`,
+        [tokenHash, linkCodeHash]
+      );
       const selected = await client.query<{
         claim_id: string;
         registration_id: string;
@@ -573,6 +589,22 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
+      // Helper changes to one bundle must run one at a time. Otherwise two
+      // helpers confirming together each count only their own side, so the
+      // pair (or the last pair of the bundle) never becomes confirmed and the
+      // bundle is stuck in pairing. Under READ COMMITTED, every statement after
+      // this lock sees whatever the previous confirmation committed.
+      await client.query(
+        `SELECT bundle.id
+         FROM stamp_helper_registrations registration
+         JOIN stamp_helper_sides side
+           ON side.helper_registration_id = registration.id
+         JOIN stamp_helper_pairs pair ON pair.id = side.pair_id
+         JOIN stamp_bundles bundle ON bundle.id = pair.bundle_id
+         WHERE registration.access_token_hash = $1
+         FOR UPDATE OF bundle`,
+        [tokenHash]
+      );
       const confirmed = await client.query(
         `UPDATE stamp_helper_sides side
          SET confirmed_at = COALESCE(side.confirmed_at, NOW())

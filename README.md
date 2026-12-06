@@ -65,6 +65,8 @@ npm run typecheck
 
 Protocol v2 test vectors live in `packages/protocol/test/stampProtocolV2.test.ts`. Relay state and one-use behavior are covered in `services/relay/test/stampService.test.ts`.
 
+Concurrent helper steps are tested against a real database in `services/relay/test/stampRepository.postgres.test.ts`. Those tests run only when `TEST_DATABASE_URL` points to a PostgreSQL database (for example the Docker Compose one); each run uses and then drops its own schema. CI always runs them.
+
 ## Security and contributions
 
 - Read [SECURITY.md](SECURITY.md) before reporting a vulnerability.
