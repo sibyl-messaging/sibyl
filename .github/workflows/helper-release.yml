@@ -1,0 +1,74 @@
+name: Helper release
+
+# Builds the borrowed-phone page twice, checks both builds are identical, and
+# publishes a signed build-provenance attestation for every file it serves.
+# The helper monitor checks the live page against these attestations.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/stamp-helper/**"
+      - "packages/protocol/**"
+      - "package-lock.json"
+      - "package.json"
+      - ".github/workflows/helper-release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: helper-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      # Same major Node.js version as the Vercel project, so both builds
+      # produce the same bytes.
+      - name: Use Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build twice and compare
+        run: |
+          npm run --workspace @sibyl/stamp-helper build
+          mv apps/stamp-helper/dist "$RUNNER_TEMP/first-build"
+          npm run --workspace @sibyl/stamp-helper build
+          diff -r "$RUNNER_TEMP/first-build" apps/stamp-helper/dist
+
+      - name: List file hashes
+        working-directory: apps/stamp-helper/dist
+        run: |
+          find . -type f | sort | xargs sha256sum | tee "$RUNNER_TEMP/helper-release.sha256"
+          {
+            echo "### Borrowed-phone page files for ${GITHUB_SHA}"
+            echo '```'
+            cat "$RUNNER_TEMP/helper-release.sha256"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "apps/stamp-helper/dist/**"
+
+      - name: Keep the built files
+        uses: actions/upload-artifact@v4
+        with:
+          name: stamp-helper-${{ github.sha }}
+          path: apps/stamp-helper/dist
+          retention-days: 90

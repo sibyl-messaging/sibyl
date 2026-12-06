@@ -1,0 +1,40 @@
+name: Helper monitor
+
+# Every hour, downloads the live borrowed-phone page and checks that each file
+# it serves was built and attested by the helper release workflow. A failed
+# run here is public evidence that the page was changed outside this
+# repository. It cannot catch a page served differently to one person.
+
+on:
+  schedule:
+    - cron: "41 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  attestations: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Use Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Check the live page
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A deploy and its attestation can finish minutes apart, so a first
+          # failure waits and checks once more before the run fails.
+          if node scripts/check-helper-deploy.mjs https://sibyl-helper.vercel.app/ --attest; then
+            exit 0
+          fi
+          sleep 600
+          node scripts/check-helper-deploy.mjs https://sibyl-helper.vercel.app/ --attest

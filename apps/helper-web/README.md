@@ -1,10 +1,10 @@
 # Sibyl paper-stamp web prototype
 
-This is the Protocol v3 browser application. It contains the main-phone test flow, borrowed-phone helper flow, onboarding, security explanation, and printable paper wheels.
+This is the Protocol v3 main-phone browser application. It contains the main-phone test flow, onboarding, security explanation, and printable paper wheels. The borrowed-phone page moved to its own app and address, [`apps/stamp-helper`](../stamp-helper/README.md); `?mode=helper` links redirect there.
 
 > **Experimental and unaudited:** do not use this prototype for real secrets or personal safety.
 
-A borrowed phone creates an ephemeral X-Wing key (X25519 plus ML-KEM-768) locally, shows a public-only QR to the main phone, and derives one 26-number paper share with its remote partner. Both borrowed phones commit to a random value before the exchange and show a six-digit check code that the two people compare by voice. The numbers appear only after the codes match.
+On the borrowed-phone page, a phone creates an ephemeral X-Wing key (X25519 plus ML-KEM-768) locally, shows a public-only QR to the main phone, and derives one 26-number paper share with its remote partner. Both borrowed phones commit to a random value before the exchange and show a six-digit check code that the two people compare by voice. The numbers appear only after the codes match.
 
 The main phone:
 

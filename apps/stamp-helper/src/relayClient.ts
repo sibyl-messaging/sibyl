@@ -7,8 +7,16 @@ import {
 } from "@sibyl/protocol";
 
 export class HelperRelayError extends Error {
-  constructor(readonly status: number) {
-    super(`The helper connection failed (${status})`);
+  constructor(
+    readonly status: number,
+    /** How long the relay asked this phone to wait, from Retry-After. */
+    readonly retryAfterMs?: number
+  ) {
+    super(
+      status === 429
+        ? "Sibyl is busy right now. Wait a minute, then try again."
+        : `The helper connection failed (${status})`
+    );
   }
 }
 
@@ -71,10 +79,17 @@ export class HelperRelayClient {
     const response = await fetch(`${this.relayUrl}${path}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      cache: "no-store",
+      credentials: "omit",
+      referrerPolicy: "no-referrer"
     });
     if (!response.ok) {
-      throw new HelperRelayError(response.status);
+      const retryAfter = Number(response.headers.get("retry-after"));
+      throw new HelperRelayError(
+        response.status,
+        Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1_000 : undefined
+      );
     }
     return response.json();
   }

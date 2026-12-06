@@ -8,6 +8,7 @@
   },
   "workspaces": [
     "apps/helper-web",
+    "apps/stamp-helper",
     "services/*",
     "packages/*"
   ],
@@ -16,9 +17,10 @@
     "build:protocol": "npm run --workspace @sibyl/protocol build",
     "build:relay": "npm run --workspace @sibyl/relay build",
     "build:helper": "npm run --workspace @sibyl/helper-web build",
-    "build": "npm run build:protocol && npm run build:relay && npm run build:helper",
-    "test": "npm run build:protocol && npm run --workspace @sibyl/protocol test && npm run --workspace @sibyl/relay test && npm run --workspace @sibyl/helper-web test",
-    "lint": "npm run --workspace @sibyl/protocol lint && npm run --workspace @sibyl/relay lint && npm run --workspace @sibyl/helper-web lint",
-    "typecheck": "npm run build:protocol && npm run --workspace @sibyl/protocol typecheck && npm run --workspace @sibyl/relay typecheck && npm run --workspace @sibyl/helper-web typecheck"
+    "build": "npm run build:protocol && npm run build:relay && npm run build:helper && npm run build:stamp-helper",
+    "test": "npm run build:protocol && npm run --workspace @sibyl/protocol test && npm run --workspace @sibyl/relay test && npm run --workspace @sibyl/helper-web test && npm run --workspace @sibyl/stamp-helper test",
+    "lint": "npm run --workspace @sibyl/protocol lint && npm run --workspace @sibyl/relay lint && npm run --workspace @sibyl/helper-web lint && npm run --workspace @sibyl/stamp-helper lint",
+    "typecheck": "npm run build:protocol && npm run --workspace @sibyl/protocol typecheck && npm run --workspace @sibyl/relay typecheck && npm run --workspace @sibyl/helper-web typecheck && npm run --workspace @sibyl/stamp-helper typecheck",
+    "build:stamp-helper": "npm run --workspace @sibyl/stamp-helper build"
   }
 }
