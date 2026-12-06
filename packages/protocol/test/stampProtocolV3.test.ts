@@ -36,17 +36,18 @@ const SECOND_SHARE: StampShare = [
 ];
 
 const SHARE_CONTEXT: StampShareContext = {
-  version: 2,
+  version: 3,
   sessionId: "session_test_001",
   bundleId: "bundle_test_001",
   initiatorUserId: "alice",
   recipientUserId: "bob",
   shareIndex: 0,
+  shareCount: 2,
   bundleSequence: 7
 };
 
 const UNSIGNED_MESSAGE: UnsignedStampCiphertextMessage = {
-  version: 2,
+  version: 3,
   messageId: "message_test_001",
   conversationId: "conversation_alice_bob",
   bundleId: "bundle_test_001",
@@ -58,7 +59,7 @@ const UNSIGNED_MESSAGE: UnsignedStampCiphertextMessage = {
 };
 
 const READY_BUNDLE: StampBundleDescriptor = {
-  version: 2,
+  version: 3,
   sessionId: "session_test_001",
   bundleId: "bundle_test_001",
   initiatorUserId: "alice",
@@ -125,12 +126,29 @@ describe("unbiased helper-pair share derivation", () => {
     expect(mapUniformBytesToStampValues(Uint8Array.from([1]), 0)).toEqual([]);
   });
 
-  it("matches the fixed Protocol v2 derivation vector", () => {
+  it("matches the fixed Protocol v3 derivation vector", () => {
     const exporterSecret = Uint8Array.from({ length: 32 }, (_, index) => index);
     expect(deriveStampShare(exporterSecret, SHARE_CONTEXT)).toEqual([
-      13, 9, 6, 17, 2, 16, 14, 8, 11, 14, 7, 21, 4,
-      9, 9, 17, 21, 5, 21, 16, 17, 19, 24, 14, 12, 6
+      1, 13, 8, 21, 12, 5, 2, 17, 2, 10, 0, 23, 21,
+      13, 12, 4, 0, 21, 7, 25, 0, 2, 5, 12, 4, 14
     ]);
+    expect(deriveStampShare(exporterSecret, SHARE_CONTEXT, 1)).toEqual([
+      9, 25, 9, 2, 15, 2, 13, 23, 10, 10, 4, 23, 15,
+      23, 2, 16, 8, 7, 11, 24, 24, 15, 6, 18, 9, 25
+    ]);
+  });
+
+  it("binds the share to the part count and refuses impossible parts", () => {
+    const exporterSecret = new Uint8Array(32).fill(7);
+    expect(deriveStampShare(exporterSecret, SHARE_CONTEXT)).not.toEqual(
+      deriveStampShare(exporterSecret, { ...SHARE_CONTEXT, shareCount: 3 })
+    );
+    expect(() =>
+      deriveStampShare(exporterSecret, { ...SHARE_CONTEXT, shareIndex: 2 })
+    ).toThrow("smaller than the share count");
+    expect(() => deriveStampShare(exporterSecret, SHARE_CONTEXT, -1)).toThrow(
+      "out of range"
+    );
   });
 
   it("binds the share to every canonical session field", () => {

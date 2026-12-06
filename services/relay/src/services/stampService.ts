@@ -1,12 +1,18 @@
 import { createHash, randomBytes } from "node:crypto";
 
 import {
+  abortStampHelperRequestSchema,
   approveStampHelperClaimRequestSchema,
   attachStampHelperRequestSchema,
+  CHECK_COMMITMENT_BYTES,
+  CHECK_NONCE_BYTES,
   createStampBundleRequestSchema,
+  HELPER_ENCAPSULATION_BYTES,
+  HELPER_PUBLIC_KEY_BYTES,
   publishStampHelperEncapsulationRequestSchema,
   registeredStampHelperSchema,
   registerStampHelperRequestSchema,
+  revealStampHelperCheckNonceRequestSchema,
   signedStampCiphertextMessageSchema,
   stampBundleDescriptorSchema,
   stampBundleSetupSchema,
@@ -15,13 +21,17 @@ import {
   stampHelperAttachmentClaimStatusSchema,
   stampHelperSlotSchema,
   stampHelperStatusSchema,
+  STAMP_PROTOCOL_VERSION,
+  verifyCheckCommitment,
   verifyStampCiphertextMessageSignature,
+  type AbortStampHelperRequest,
   type ApproveStampHelperClaimRequest,
   type AttachStampHelperRequest,
   type CreateStampBundleRequest,
   type PublishStampHelperEncapsulationRequest,
   type RegisteredStampHelper,
   type RegisterStampHelperRequest,
+  type RevealStampHelperCheckNonceRequest,
   type SignedStampCiphertextMessage,
   type StampBundleDescriptor,
   type StampBundleSetup,
@@ -42,7 +52,6 @@ import type {
 } from "./stampRepository.js";
 
 const HELPER_SETUP_TTL_MS = 30 * 60 * 1000;
-const HPKE_X25519_PUBLIC_KEY_BYTES = 32;
 
 export interface CreateStampBundleInput extends CreateStampBundleRequest {
   initiatorUserId: string;
@@ -109,7 +118,7 @@ export class StampService {
     for (let shareIndex = 0; shareIndex < request.shareCount; shareIndex += 1) {
       const pairId = this.idFactory("stp");
       const baseSlot = {
-        version: 2 as const,
+        version: STAMP_PROTOCOL_VERSION,
         pairId,
         bundleId,
         shareIndex,
@@ -183,8 +192,13 @@ export class StampService {
     const input = registerStampHelperRequestSchema.parse(rawInput);
     assertCanonicalBase64Length(
       input.hpkePublicKey,
-      HPKE_X25519_PUBLIC_KEY_BYTES,
+      HELPER_PUBLIC_KEY_BYTES,
       "hpkePublicKey"
+    );
+    assertCanonicalBase64Length(
+      input.checkCommitment,
+      CHECK_COMMITMENT_BYTES,
+      "checkCommitment"
     );
     const registrationId = this.idFactory("sth");
     const registrationToken = this.tokenFactory();
@@ -193,13 +207,15 @@ export class StampService {
       registrationId,
       accessTokenHash: hashCapabilityToken(registrationToken),
       hpkePublicKey: input.hpkePublicKey,
+      checkCommitment: input.checkCommitment,
       expiresAtMs
     });
     return registeredStampHelperSchema.parse({
-      version: 2,
+      version: STAMP_PROTOCOL_VERSION,
       registrationId,
       registrationToken,
       hpkePublicKey: input.hpkePublicKey,
+      checkCommitment: input.checkCommitment,
       expiresAtMs
     });
   }
@@ -225,7 +241,7 @@ export class StampService {
       );
     }
     return stampHelperAttachmentClaimSchema.parse({
-      version: 2,
+      version: STAMP_PROTOCOL_VERSION,
       ...claim,
       linkCode: input.linkCode
     });
@@ -244,7 +260,7 @@ export class StampService {
       throw new HttpError(404, "Helper link request not found");
     }
     return stampHelperAttachmentClaimStatusSchema.parse({
-      version: 2,
+      version: STAMP_PROTOCOL_VERSION,
       ...claim
     });
   }
@@ -291,7 +307,7 @@ export class StampService {
     const input = publishStampHelperEncapsulationRequestSchema.parse(rawInput);
     assertCanonicalBase64Length(
       input.hpkeEncapsulation,
-      HPKE_X25519_PUBLIC_KEY_BYTES,
+      HELPER_ENCAPSULATION_BYTES,
       "hpkeEncapsulation"
     );
     const helper = await this.repository.publishHpkeEncapsulation(
@@ -319,11 +335,89 @@ export class StampService {
     if (!helper) {
       throw new HttpError(
         409,
-        "Both helpers must join and finish HPKE setup before confirmation"
+        "Both helpers must join, finish HPKE setup, and reveal their checks before confirmation"
       );
     }
     if (!helper.bundleId) {
       throw new HttpError(409, "Helper is not attached to a stamp bundle");
+    }
+    const bundle = await this.repository.getBundleById(helper.bundleId);
+    if (!bundle) {
+      throw new HttpError(404, "Stamp bundle not found");
+    }
+    return {
+      helper: stampHelperStatusSchema.parse(helper),
+      bundle: stampBundleDescriptorSchema.parse(bundle)
+    };
+  }
+
+  /**
+   * A helper reveals its check nonce once its pair's key exchange is fixed.
+   * The nonce must open the commitment the helper made when it registered.
+   */
+  async revealCheckNonce(
+    rawInput: RevealStampHelperCheckNonceRequest
+  ): Promise<StampHelperStatus> {
+    const input = revealStampHelperCheckNonceRequestSchema.parse(rawInput);
+    const nonce = decodeCanonicalBase64(
+      input.checkNonce,
+      CHECK_NONCE_BYTES,
+      "checkNonce"
+    );
+    const tokenHash = hashCapabilityToken(input.registrationToken);
+    const commitment = await this.repository.getHelperCheckCommitment(
+      tokenHash,
+      this.now()
+    );
+    if (!commitment) {
+      throw new HttpError(404, "Active helper session not found");
+    }
+    if (
+      !verifyCheckCommitment(
+        decodeCanonicalBase64(
+          commitment.hpkePublicKey,
+          HELPER_PUBLIC_KEY_BYTES,
+          "hpkePublicKey"
+        ),
+        nonce,
+        decodeCanonicalBase64(
+          commitment.checkCommitment,
+          CHECK_COMMITMENT_BYTES,
+          "checkCommitment"
+        )
+      )
+    ) {
+      throw new HttpError(400, "The check nonce does not match this helper's commitment");
+    }
+    const helper = await this.repository.revealCheckNonce(
+      tokenHash,
+      input.checkNonce,
+      this.now()
+    );
+    if (!helper) {
+      throw new HttpError(
+        409,
+        "A check can be revealed only once, after both helpers join and the HPKE encapsulation is published"
+      );
+    }
+    return stampHelperStatusSchema.parse(helper);
+  }
+
+  /** Stops the whole stamp, for example when the two check codes differ. */
+  async abortHelper(
+    rawInput: AbortStampHelperRequest
+  ): Promise<ConfirmedStampHelper> {
+    const input = abortStampHelperRequestSchema.parse(rawInput);
+    const helper = await this.repository.abortHelper(
+      hashCapabilityToken(input.registrationToken),
+      input.reason,
+      this.now()
+    );
+    if (!helper?.bundleId) {
+      throw new HttpError(
+        409,
+        "Only a helper in a stamp that is still being set up can stop it"
+      );
     }
     const bundle = await this.repository.getBundleById(helper.bundleId);
     if (!bundle) {

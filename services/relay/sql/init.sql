@@ -79,6 +79,12 @@ CREATE TABLE IF NOT EXISTS stamp_bundles (
   UNIQUE (conversation_id, initiator_user_id, recipient_user_id, bundle_sequence)
 );
 
+-- Bundles made before protocol v3 keep version 2 and are never offered again.
+-- New bundles always set the version they were made with.
+ALTER TABLE stamp_bundles
+  ADD COLUMN IF NOT EXISTS protocol_version SMALLINT NOT NULL DEFAULT 2,
+  ADD COLUMN IF NOT EXISTS failed_reason TEXT;
+
 CREATE TABLE IF NOT EXISTS stamp_helper_pairs (
   id TEXT PRIMARY KEY,
   bundle_id TEXT NOT NULL REFERENCES stamp_bundles(id) ON DELETE CASCADE,
@@ -99,6 +105,13 @@ CREATE TABLE IF NOT EXISTS stamp_helper_registrations (
   attached_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Protocol v3 check code: each helper commits to a secret nonce when it
+-- registers and reveals it once its pair's key exchange is fixed.
+ALTER TABLE stamp_helper_registrations
+  ADD COLUMN IF NOT EXISTS check_commitment TEXT,
+  ADD COLUMN IF NOT EXISTS check_nonce TEXT,
+  ADD COLUMN IF NOT EXISTS check_revealed_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS stamp_helper_sides (
   pair_id TEXT NOT NULL REFERENCES stamp_helper_pairs(id) ON DELETE CASCADE,
@@ -138,7 +151,7 @@ CREATE INDEX IF NOT EXISTS stamp_helper_claims_pending_idx
 
 CREATE TABLE IF NOT EXISTS stamp_messages (
   id TEXT PRIMARY KEY,
-  version INTEGER NOT NULL CHECK (version = 2),
+  version INTEGER NOT NULL CHECK (version IN (2, 3)),
   conversation_id TEXT NOT NULL REFERENCES conversations(id),
   bundle_id TEXT NOT NULL UNIQUE REFERENCES stamp_bundles(id),
   sender_user_id TEXT NOT NULL REFERENCES users(id),
@@ -150,6 +163,26 @@ CREATE TABLE IF NOT EXISTS stamp_messages (
   accepted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   acknowledged_at TIMESTAMPTZ
 );
+
+-- Databases made before protocol v3 only allow version 2 messages. This runs
+-- on every cold start, so it only touches the constraint (which locks the
+-- table) when the stored definition is not already the current one.
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conrelid = 'stamp_messages'::regclass
+      AND conname = 'stamp_messages_version_check'
+      AND pg_get_constraintdef(oid) = 'CHECK ((version = ANY (ARRAY[2, 3])))'
+  ) THEN
+    ALTER TABLE stamp_messages
+      DROP CONSTRAINT IF EXISTS stamp_messages_version_check;
+    ALTER TABLE stamp_messages
+      ADD CONSTRAINT stamp_messages_version_check CHECK (version IN (2, 3));
+  END IF;
+END
+$$;
 
 CREATE INDEX IF NOT EXISTS stamp_messages_recipient_pending_idx
   ON stamp_messages (recipient_user_id, accepted_at)

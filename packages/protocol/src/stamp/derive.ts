@@ -16,7 +16,8 @@ import {
 const MIN_EXPORTER_SECRET_BYTES = 32;
 const DERIVATION_BLOCK_BYTES = 64;
 const MAX_DERIVATION_ROUNDS = 256;
-const DERIVATION_DOMAIN = utf8ToBytes("sibyl/stamp-share/v2");
+const DERIVATION_DOMAIN = utf8ToBytes("sibyl/stamp-share/v3");
+const MAX_STAMP_INDEX = 0xffff;
 
 function concatenateBytes(...parts: Uint8Array[]): Uint8Array {
   const result = new Uint8Array(
@@ -62,13 +63,20 @@ export function mapUniformBytesToStampValues(
 /**
  * Converts one high-entropy exporter secret from an authenticated helper-pair
  * session into the matching 26 paper values shown independently at each end.
+ *
+ * `stampIndex` lets one helper pair make several independent stamps from the
+ * same exporter secret. Each index gives an unrelated line of 26 values.
  */
 export function deriveStampShare(
   exporterSecret: Uint8Array,
-  context: StampShareContext
+  context: StampShareContext,
+  stampIndex = 0
 ): StampShare {
   if (exporterSecret.length < MIN_EXPORTER_SECRET_BYTES) {
     throw new Error("Exporter secret must contain at least 32 bytes");
+  }
+  if (!Number.isInteger(stampIndex) || stampIndex < 0 || stampIndex > MAX_STAMP_INDEX) {
+    throw new Error("Stamp index is out of range");
   }
 
   const contextBytes = encodeStampShareContext(context);
@@ -83,6 +91,7 @@ export function deriveStampShare(
     const info = concatenateBytes(
       DERIVATION_DOMAIN,
       contextBytes,
+      encodeRound(stampIndex),
       encodeRound(round)
     );
     const block = hkdf(

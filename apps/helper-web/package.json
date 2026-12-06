@@ -7,13 +7,11 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "test": "vitest run",
+    "test": "vitest run --passWithNoTests",
     "typecheck": "tsc -b --pretty false",
     "lint": "tsc -b --pretty false"
   },
   "dependencies": {
-    "@hpke/core": "^1.9.0",
-    "@hpke/dhkem-x25519": "^1.8.0",
     "@sibyl/protocol": "0.1.0",
     "qr-scanner": "^1.4.2",
     "qrcode": "^1.5.4",

@@ -1,6 +1,8 @@
 import { randomBytes } from "@noble/hashes/utils.js";
 import {
+  STAMP_PROTOCOL_VERSION,
   formatPublicStampLabel,
+  stampBundleDescriptorSchema,
   generateX25519KeyPair,
   padStampCiphertext,
   signStampCiphertextMessage,
@@ -40,6 +42,9 @@ interface TestState {
   role: TestRole;
   shareCount: number;
   conversationId?: string;
+  // The stamp being made, so a stopped stamp is reported instead of silently
+  // replaced by a new one.
+  currentBundleId?: string;
   finishedMessage?: {
     direction: "sent" | "received";
     stampLabel: string;
@@ -375,6 +380,18 @@ class MainPhoneFlow {
       await this.showSetup(active.setup);
       return;
     }
+    if (this.state.currentBundleId) {
+      const previous = stampBundleDescriptorSchema.parse(
+        await this.relay.getJson(
+          `/v2/stamp-bundles/${encodeURIComponent(this.state.currentBundleId)}`,
+          this.accessToken
+        )
+      );
+      if (previous.state === "failed" || previous.state === "expired") {
+        this.renderStampStopped(previous);
+        return;
+      }
+    }
     if (this.state.role === "join") {
       this.renderWaiting("Your friend is starting…", "Keep this page open.");
       window.setTimeout(() => void this.loadOrCreateSetup(), POLL_MS);
@@ -398,6 +415,10 @@ class MainPhoneFlow {
   }
 
   private async showSetup(setup: StampBundleSetup): Promise<void> {
+    if (this.state && this.state.currentBundleId !== setup.descriptor.bundleId) {
+      this.state.currentBundleId = setup.descriptor.bundleId;
+      saveJson(STATE_KEY, this.state);
+    }
     if (setup.descriptor.state === "ready") {
       if (this.state?.role === "start") {
         this.renderSendMessage(setup.descriptor);
@@ -522,7 +543,7 @@ class MainPhoneFlow {
       const signingKey = base64ToBytes(credentials.signingSecretKey);
       const message = signStampCiphertextMessage(
         {
-          version: 2,
+          version: STAMP_PROTOCOL_VERSION,
           messageId: `webmsg_${crypto.randomUUID().replace(/-/g, "")}`,
           conversationId: this.state.conversationId!,
           bundleId: descriptor.bundleId,
@@ -719,12 +740,35 @@ class MainPhoneFlow {
       <section class="step" aria-labelledby="claim-title">
         ${progressMarkup(claim.shareIndex, total)}
         <p class="eyebrow">${approved ? `Phone ${claim.shareIndex + 1} linked` : "Say these digits"}</p>
-        <h1 id="claim-title">${approved ? "Now put this phone away." : "Show this code to the borrowed phone."}</h1>
+        <h1 id="claim-title">${approved ? "Compare codes, then put this phone away." : "Show this code to the borrowed phone."}</h1>
         ${approved
-          ? `<div class="pulse-mark" aria-hidden="true"><span></span></div><p class="detail">Put it face down in a bag or another room before the borrowed phone shows its numbers. Come back for it when the borrowed phone says Done.</p><p class="detail">The numbers appear after ${friendName} links Phone ${claim.shareIndex + 1}.</p>`
+          ? `<div class="pulse-mark" aria-hidden="true"><span></span></div><p class="detail">After ${friendName} links Phone ${claim.shareIndex + 1}, the borrowed phone shows a check code. Call ${friendName} from a phone that is not this one, and compare codes on the borrowed phones.</p><p class="detail">Then put this phone face down in a bag or another room before the numbers appear. Come back for it when the borrowed phone says Done.</p>`
           : `<div class="link-code" aria-label="Link code ${claim.linkCode}">${claim.linkCode.slice(0, 3)} ${claim.linkCode.slice(3)}</div><p class="detail">A photograph of its QR is not enough.</p>`}
       </section>
     `);
+  }
+
+  private renderStampStopped(descriptor: StampBundleDescriptor): void {
+    const stampLabel = formatPublicStampLabel(descriptor.bundleId);
+    const failed = descriptor.state === "failed";
+    this.app.innerHTML = shell(`
+      <section class="step status-step" aria-labelledby="stopped-title">
+        <p class="eyebrow error-eyebrow">${failed ? "Stamp stopped" : "Time ran out"}</p>
+        <h1 id="stopped-title">Don’t use ${stampLabel}.</h1>
+        <p class="detail">${failed
+          ? "A check code did not match, or a borrowed phone stopped the setup. Someone may have interfered."
+          : "This stamp was not finished in time."}</p>
+        <p class="detail">Cross out every part of ${stampLabel} you wrote. Ask your friend to do the same.</p>
+        <button class="primary-button" id="new-stamp" type="button">${this.state?.role === "start" ? "Make a new stamp" : "Wait for a new stamp"}</button>
+      </section>
+    `);
+    this.onClick("new-stamp", () => {
+      if (this.state) {
+        delete this.state.currentBundleId;
+        saveJson(STATE_KEY, this.state);
+      }
+      void this.loadOrCreateSetup();
+    });
   }
 
   private renderWaiting(title: string, detail: string): void {
