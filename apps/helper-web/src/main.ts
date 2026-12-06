@@ -127,6 +127,7 @@ function renderGettingStarted(): void {
           <li>one assembled paper wheel</li>
           <li>paper and a pen</li>
           <li>at least two different borrowed phones</li>
+          <li>a bag or another room to put their main phone in</li>
         </ul>
         <p>Both people should be available at the same time while making the paper stamps.</p>
       </section>
@@ -161,7 +162,7 @@ function renderAbout(): void {
         <h2 id="phones-title">Why borrow several separate phones?</h2>
         <p>Alice and Bob do not share phones and do not need to meet. Alice borrows one phone near her. Bob separately borrows another phone near him. The app pairs those two phones so they create the same random paper part at both ends.</p>
         <p>They repeat this with at least two separate phone pairs. Each borrowed phone knows only one part. The main phones and server never receive any of the parts.</p>
-        <p>So hacking one main phone is not enough. To read the message, an attacker would also need every paper part from one side—or control every borrowed phone used on that side.</p>
+        <p>So spyware that only watches a main phone sees nothing it can read. To read the message, an attacker would also need every paper part from one side, or control of every borrowed phone used on that side.</p>
       </section>
 
       <section class="explain-section" aria-labelledby="reuse-title">
@@ -171,7 +172,9 @@ function renderAbout(): void {
 
       <section class="explain-section limits-section" aria-labelledby="limits-title">
         <h2 id="limits-title">What Sibyl does not protect</h2>
-        <p>Sibyl protects the readable content, not everything around it. The server can still see which accounts exchanged data, when it happened, and the message length. It could also block or damage a message.</p>
+        <p>Sibyl protects the readable content, not everything around it. The server can still see which accounts exchanged data and when. It could also block a message, or change its letters without either of you noticing.</p>
+        <p><strong>Sibyl does not yet protect against spyware that takes full control of a main phone while stamps are being made.</strong> That phone could secretly link your borrowed phones to an attacker’s phones instead of your friend’s, so the attacker gets the same numbers you copy. This is the most important open problem.</p>
+        <p>A hacked main phone can also use its camera and microphone. Keep it out of sight whenever stamp numbers or the real message are visible.</p>
         <p>If someone watches the paper, gets every paper part from one side, controls every borrowed phone used on that side, or you type the real message into a phone, the message is no longer protected.</p>
         <p class="prototype-note">Sibyl is an experimental prototype. It has not been independently security-audited.</p>
       </section>
@@ -247,7 +250,7 @@ async function poll(): Promise<void> {
         result.hpkeEncapsulation
       );
       stamp = result.stamp;
-      renderStamp(stamp, status.shareContext.bundleId, status.shareIndex);
+      renderPhoneAwayCheck(stamp, status.shareContext.bundleId, status.shareIndex);
       return;
     }
 
@@ -257,7 +260,7 @@ async function poll(): Promise<void> {
       return;
     }
     stamp = await cryptoSession.deriveAsRecipient(status);
-    renderStamp(stamp, status.shareContext.bundleId, status.shareIndex);
+    renderPhoneAwayCheck(stamp, status.shareContext.bundleId, status.shareIndex);
   } catch (error) {
     if (isNetworkError(error) && networkFailures < MAX_NETWORK_FAILURES) {
       networkFailures += 1;
@@ -369,6 +372,28 @@ function renderWaitingForPartner(shareIndex: number | null): void {
   renderStatus(
     "Linked. Keep this open.",
     `The numbers appear after the other person links ${phoneNumber}.`
+  );
+}
+
+// A hacked main phone is usually within reach during setup and can turn on its
+// camera or microphone. The numbers stay hidden until the person confirms it
+// is out of sight.
+function renderPhoneAwayCheck(
+  values: StampShare,
+  bundleId: string,
+  shareIndex: number
+): void {
+  app.innerHTML = pageShell(`
+    <section class="step" aria-labelledby="step-title">
+      <p class="eyebrow">Before the numbers appear</p>
+      <h1 id="step-title">Put your main phone away.</h1>
+      <p class="detail">Put it face down in a bag or another room. If it is hacked, its camera could see this screen and your paper.</p>
+      <button class="primary-button" type="button" id="phone-away-button">It’s away. Show the numbers</button>
+    </section>
+  `);
+  document.querySelector<HTMLButtonElement>("#phone-away-button")?.addEventListener(
+    "click",
+    () => renderStamp(values, bundleId, shareIndex)
   );
 }
 
