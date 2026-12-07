@@ -41,6 +41,15 @@ const envSchema = z
 
 export type Env = z.infer<typeof envSchema>;
 
-export function loadEnv(): Env {
-  return envSchema.parse(process.env);
+export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
+  // The Neon integration gives Vercel previews the production database
+  // settings. Code from a branch that is not merged must never run against
+  // live data, so the relay refuses to start as a preview. vercel.json also
+  // stops branches from building relay previews at all.
+  if (source.VERCEL_ENV === "preview") {
+    throw new Error(
+      "The relay does not run as a Vercel preview, because previews would use the production database."
+    );
+  }
+  return envSchema.parse(source);
 }

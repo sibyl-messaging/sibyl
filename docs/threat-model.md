@@ -160,6 +160,10 @@ A sweep enforces the time limits. It runs after requests, at most once every 10 
 
 Only the setup expires. A ready stamp book is not swept, however old it is, because its stamps are still on paper.
 
+### Where the relay runs
+
+Only the `main` branch deploys the relay. The hosting setup gives Vercel preview deployments the same database settings as production, so code from a branch that is not merged could otherwise run against live data. Two things stop that: `vercel.json` turns off relay builds for every other branch, and the relay refuses to start when Vercel runs it as a preview. Preview deployments sit behind Vercel sign-in, and pull requests from forks need a team member's approval before Vercel builds them.
+
 ### What the relay logs
 
 Each request line holds only the method, the path without its query string, a request id and the status code. It logs no client address, port or hostname, and a test checks this.
@@ -202,4 +206,3 @@ Sibyl does not promise:
 - The web client keeps its signing key as a non-extractable browser key in IndexedDB. A copied storage file or an injected script cannot carry the key away. A fully hacked phone can still ask the browser to sign while the page is open, and there is no recovery if the key is lost.
 - Erasing on real iPhone and Android browsers needs the manual checklist.
 - A swapped borrowed-phone page served to only one person is not caught by the public monitor.
-- Preview deployments of the relay use the same database as production, so code on any pushed branch runs against live data. Previews should get their own database.
