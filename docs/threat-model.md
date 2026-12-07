@@ -4,7 +4,7 @@ Status: working threat model for an experimental prototype that has not been ind
 
 ## Security goal
 
-Protect the readable content of one short message even when an attacker fully controls both main phones and the relay, as long as:
+Protect the readable content of each short message even when an attacker fully controls both main phones and the relay, as long as:
 
 - for at least one part, both of its borrowed phones were honest;
 - the people compared every part's check code on a call that did not go through a main phone;
@@ -15,15 +15,17 @@ The design addresses the endpoint problem: ordinary encrypted messaging eventual
 ## Protected assets
 
 - The readable message written by Alice and recovered by Bob.
-- Each 26-number part created by a pair of borrowed phones.
-- The complete paper stamp formed by all parts.
+- Each 26-number line created by a pair of borrowed phones. One setup makes a stamp book of 1 to 10 stamps (3 by default), so each pair makes one line per stamp.
+- Each complete paper stamp, formed by one line from every part.
+- The unused stamps of a book, which stay on paper until they are used.
 - Main-phone signing keys.
 - Temporary borrowed-phone secrets while a part is being made.
 
 ## What the main phones and relay may see
 
 - Account, conversation, device, stamp, part and timing metadata.
-- The number of parts.
+- The number of parts, and the number of stamps in each book.
+- Which person sends with each stamp, which stamps are used, and the stamp number of each message.
 - Each borrowed phone's X-Wing public key, its check commitment, and later its check nonce, plus the encapsulation for each part. The relay deletes all of these as soon as both borrowed phones of a part confirm, and for every part when a stamp is stopped.
 - Public stamp labels and stamp state.
 - Signed A to Z ciphertext. The web client pads every message to 26 letters, so the relay sees a fixed length; the sending phone still sees how many letters were typed.
@@ -37,7 +39,7 @@ Confidentiality depends on all of the following:
 
 1. Alice and Bob never type, photograph, say aloud near a phone, or display the readable message or stamp numbers on a networked device.
 2. The paper stays private from cameras, bystanders, coercion and theft, and used stamps are crossed out.
-3. Each complete stamp is used for exactly one message.
+3. Each stamp is used for exactly one message, by the person whose paper lines for it all say Send.
 4. For at least one part, both of its borrowed phones are honest: each runs the published page, keeps no copy of its secrets, and was not watched while numbers were on screen. Both phones of a pair know that part's numbers, so one dishonest phone gives the part away.
 5. **The people compare every part's check code**, by voice, before copying numbers, and stop on any mismatch.
 6. **The call used to compare codes does not go through either main phone.** A hacked main phone that carries the call could replay or alter what each person hears.
@@ -46,6 +48,8 @@ Confidentiality depends on all of the following:
 9. X-Wing, HPKE, SHA-256, HKDF and Ed25519 behave as specified, the libraries implement them correctly, and the browser's random numbers are sound. X-Wing is still an IETF Internet-Draft, not a final standard.
 
 More parts mean more borrowed phones an attacker must control: one in every pair. They do not repair skipped check codes, compromised paper, or stamp reuse.
+
+More stamps per book change none of this. One check code per part covers every stamp in the book, because every stamp comes from the same key exchange.
 
 ## Attacker cases
 
@@ -82,7 +86,7 @@ Someone could record the key exchanges today and break them later with a quantum
 
 ### Borrowed phone, hacked
 
-One borrowed phone handles one part, and each part uses a different pair of borrowed phones. A hacked borrowed phone learns its own part. It cannot be caught by the check code, because it runs the honest protocol and simply leaks. Both phones of a pair know the same numbers, so an attacker needs one hacked borrowed phone in every pair, on either side: with two parts, two hacked borrowed phones.
+One borrowed phone handles one part, and each part uses a different pair of borrowed phones. A hacked borrowed phone learns its own part, for every stamp in the book. It cannot be caught by the check code, because it runs the honest protocol and simply leaks. Both phones of a pair know the same numbers, so an attacker needs one hacked borrowed phone in every pair, on either side: with two parts, two hacked borrowed phones.
 
 The borrowed-phone page:
 - shows numbers only after the codes match;
@@ -111,9 +115,25 @@ A message or link could send someone to a look-alike page. The rules printed on 
 
 Anyone who sees every part of a stamp and its ciphertext can read the message. Sibyl does not protect against cameras, physical search, coercion, handwriting impressions, or used stamps that were not destroyed.
 
+A stamp book lasts until it is used, so its unused lines can sit on paper for weeks. Unused stamps protect future messages: keep the paper as safe as a message, and destroy any book you stop using.
+
 ### Reused stamp
 
-Two messages on one stamp leak the difference between them, which can reveal both. The relay accepts one message per stamp atomically, and people cross a stamp out after one use.
+Two messages on one stamp leak the difference between them, which can reveal both.
+
+Three things stand against reuse:
+- Each stamp in a book carries messages one way only. The borrowed phone marks each line "Send" or "Read" from the role it locked in during the check code, and the stamp number: the person who started the setup sends with #1, #3, #5 and so on, the other person with #2, #4 and so on. Neither the relay nor a main phone chooses these labels.
+- People send only with a stamp whose lines all say Send, and cross it out after one use. The main phone reminds them and offers a stop button when a line says Read.
+- The relay keeps one row per stamp and stores a message only if the stamp is in the book, unused, and belongs to the sender. It marks the stamp used in the same transaction, so two sends at once cannot both win.
+
+Within one pair whose codes matched, one phone took each role, so for every stamp one person's line says Send and the other's says Read. As long as one part's pair is honest, at most one person can see Send on every line of a stamp. To get both people to send with one stamp, an attacker needs a dishonest phone in every pair, and then already knows the stamp.
+
+What a dishonest relay can still do:
+- Tell each borrowed phone a different role, part by part. Each person then sees a stamp whose lines are mixed, Send on some and Read on others. People stop, so this blocks the stamp but leaks nothing.
+- Tell the two phones of a pair a different number of stamps. Lines that one person has and the other lacks cannot be read: also a block, not a leak. A borrowed phone stops if the number changes after it first sees it.
+- Suggest, alone or through a hacked main phone, a stamp that is used or marked Read. The paper is the authority: people check their lines before sending.
+
+The message signature covers the stamp number, so the relay cannot move a message to another stamp. A hacked sending phone can sign any number; the receiver then decodes nonsense, which is the same integrity gap listed below.
 
 ### Abuse and floods
 
@@ -130,13 +150,14 @@ Every public endpoint is rate limited (see below), so one address cannot create 
 | A delivered message | When the receiver acknowledges it |
 | An unacknowledged message | 7 days after it was accepted |
 | Borrowed-phone registrations and link requests | 1 hour after they expire |
-| A finished stamp (used, failed or expired) and everything under it | 30 days after it finished |
+| A finished stamp book (every stamp used, or stopped or out of time during setup) and everything under it | 30 days after it finished |
+| A ready stamp book with unused stamps | Kept until its last stamp is used. Its key material is already gone; only metadata remains, plus any message not yet deleted under the rows above |
 | Expired sign-in challenges and refresh tokens | When they expire |
 | Rate-limit counters | After their window |
 
 A sweep enforces the time limits. It runs after requests, at most once every 10 minutes across all relay instances, and from a daily Vercel cron at `GET /internal/maintenance`, which needs the `CRON_SECRET` bearer token. The sweep also marks stamps whose setup window passed before they were ready as expired.
 
-A ready stamp whose window passed before use is not swept. Its key material is already gone; only its metadata remains.
+Only the setup expires. A ready stamp book is not swept, however old it is, because its stamps are still on paper.
 
 ### What the relay logs
 
