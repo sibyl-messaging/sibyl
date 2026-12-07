@@ -9,8 +9,7 @@ import {
   formatCheckCode,
   formatPublicStampLabel,
   stampHelperQrPayloadSchema,
-  type RegisteredStampHelper,
-  type StampShare
+  type RegisteredStampHelper
 } from "@sibyl/protocol";
 import {
   HelperCryptoSession,
@@ -21,6 +20,13 @@ import {
 
 import { HelperRelayClient, HelperRelayError } from "./relayClient.js";
 import { retryDelay } from "./retry.js";
+import {
+  beforeLinked,
+  paperHeading,
+  stampLines,
+  useSentence,
+  type StampLine
+} from "./stampLines.js";
 import "./style.css";
 
 const POLL_INTERVAL_MS = 1_500;
@@ -61,9 +67,11 @@ type HelperScreen =
 const SECRET_SCREENS: ReadonlySet<HelperScreen> = new Set(["compare", "numbers"]);
 
 let cryptoSession: HelperCryptoSession | null = null;
+// Made once, from the first status that names the stamp book, with that
+// book's number of stamps. It never changes after that.
 let pairing: HelperPairing | null = null;
 let registration: RegisteredStampHelper | null = null;
-let stamps: StampShare[] | null = null;
+let lines: StampLine[] | null = null;
 let currentLabel: string | null = null;
 let pollTimer: number | null = null;
 let stopped = false;
@@ -121,7 +129,6 @@ async function start(): Promise<void> {
     ) {
       throw new Error("This phone's key was changed during registration");
     }
-    pairing = new HelperPairing(session);
     await renderQr(registration.registrationId);
     screen = "qr";
     schedulePoll(0);
@@ -131,12 +138,19 @@ async function start(): Promise<void> {
 }
 
 async function poll(): Promise<void> {
-  if (stopped || !registration || !pairing) return;
+  if (stopped || !registration || !cryptoSession) return;
   const token = registration.registrationToken;
   try {
     const status = await relay.status(token);
     networkFailures = 0;
-    if (stopped || !pairing) return;
+    if (stopped || !cryptoSession) return;
+    if (!pairing) {
+      if (status.stampCount === null) {
+        await handleAction(beforeLinked(status, Date.now()), token, status.shareIndex);
+        return;
+      }
+      pairing = new HelperPairing(cryptoSession, status.stampCount);
+    }
     const action = await pairing.observe(status, Date.now());
     await handleAction(action, token, status.shareIndex);
   } catch (error) {
@@ -378,11 +392,11 @@ function renderCheckCode(action: Extract<PairingAction, { type: "compare_codes" 
   });
   document.querySelector<HTMLButtonElement>("#check-button")?.addEventListener(
     "click",
-    () => void submitCheckCode(action.shareIndex)
+    () => void submitCheckCode(action.bundleId, action.shareIndex)
   );
 }
 
-async function submitCheckCode(shareIndex: number): Promise<void> {
+async function submitCheckCode(bundleId: string, shareIndex: number): Promise<void> {
   const input = document.querySelector<HTMLInputElement>("#their-code");
   const error = document.querySelector<HTMLElement>("#check-error");
   if (!pairing || !registration || !input || !error) return;
@@ -402,14 +416,17 @@ async function submitCheckCode(shareIndex: number): Promise<void> {
     await stopStamp("check_mismatch", "", registration.registrationToken);
     return;
   }
-  stamps = result.stamps;
-  renderPhoneAwayCheck(result.stamps[0]!, shareIndex);
+  // Send or read comes from the role this phone latched, which the matching
+  // check codes cover, so both people's phones agree on every stamp.
+  // The lines keep the released arrays, so destroySecrets wipes them.
+  lines = stampLines(result.stamps, result.role, bundleId, shareIndex);
+  renderPhoneAwayCheck(lines);
 }
 
 // A hacked main phone is usually within reach during setup and can turn on its
 // camera or microphone. The numbers stay hidden until the person confirms it
 // is out of sight.
-function renderPhoneAwayCheck(values: StampShare, shareIndex: number): void {
+function renderPhoneAwayCheck(shown: StampLine[]): void {
   render("numbers", `
     <section class="step" aria-labelledby="step-title">
       <p class="eyebrow">Codes match</p>
@@ -420,25 +437,23 @@ function renderPhoneAwayCheck(values: StampShare, shareIndex: number): void {
   `);
   document.querySelector<HTMLButtonElement>("#phone-away-button")?.addEventListener(
     "click",
-    () => renderStamp(values, shareIndex)
+    () => renderStamps(shown)
   );
 }
 
-function renderStamp(values: StampShare, shareIndex: number): void {
-  const rows = Array.from({ length: 13 }, (_, index) => {
-    const secondIndex = index + 13;
-    return `<div class="stamp-row">
-      ${stampEntry(index, values[index]!)}
-      ${stampEntry(secondIndex, values[secondIndex]!)}
-    </div>`;
-  }).join("");
+// One line per stamp. Each starts with what to write on paper, then whether
+// this person sends or reads with it, then its 26 numbers.
+function renderStamps(shown: StampLine[]): void {
+  const first = shown[0]!;
+  const many = shown.length > 1;
   render("numbers", `
     <section class="step stamp-step" aria-labelledby="step-title">
-      <p class="eyebrow">${currentLabel} · Part ${shareIndex + 1}</p>
-      <h1 id="step-title">Copy these 26 numbers.</h1>
-      <p class="detail">First write “${currentLabel} · Part ${shareIndex + 1}.” Then copy the numbers.</p>
-      <div class="paper-strip secret" aria-label="Your 26 paper stamp numbers">${rows}</div>
-      <button class="primary-button" type="button" id="copied-button">I copied all 26</button>
+      <p class="eyebrow">${escapeHtml(currentLabel ?? "")} · Part ${first.part}</p>
+      <h1 id="step-title">${many ? `Copy these ${shown.length} stamps.` : "Copy this stamp."}</h1>
+      <p class="detail">For each stamp, first write its top line, like “${escapeHtml(paperHeading(first))}.” Then copy its 26 numbers under it.</p>
+      <p class="detail">Send stamps are for your messages. Read stamps are for your friend’s.</p>
+      ${shown.map(stampLineMarkup).join("")}
+      <button class="primary-button" type="button" id="copied-button">${many ? `I copied all ${shown.length} stamps` : "I copied all 26"}</button>
       <p class="privacy-note">Do not photograph this screen.</p>
     </section>
   `);
@@ -484,7 +499,7 @@ function renderDone(): void {
       <div class="done-mark" aria-hidden="true">✓</div>
       <p class="eyebrow">Numbers erased</p>
       <h1 id="step-title">Done. Return this phone.</h1>
-      <p class="detail">The paper stamp is the only copy left. If you used a normal tab, close it now.</p>
+      <p class="detail">Your paper is the only copy left. If you used a normal tab, close it now.</p>
     </section>
   `);
 }
@@ -537,8 +552,8 @@ function destroySecrets(): void {
   stopped = true;
   if (pollTimer !== null) window.clearTimeout(pollTimer);
   pollTimer = null;
-  for (const values of stamps ?? []) values.fill(0);
-  stamps = null;
+  for (const line of lines ?? []) line.values.fill(0);
+  lines = null;
   pairing?.destroy();
   pairing = null;
   cryptoSession?.destroy();
@@ -582,6 +597,23 @@ function pageShell(content: string): string {
     ${content}
     <footer>You can’t hack paper.</footer>
   </main>`;
+}
+
+function stampLineMarkup(line: StampLine): string {
+  const values = line.values;
+  const rows = Array.from({ length: 13 }, (_, index) => {
+    const secondIndex = index + 13;
+    return `<div class="stamp-row">
+      ${stampEntry(index, values[index]!)}
+      ${stampEntry(secondIndex, values[secondIndex]!)}
+    </div>`;
+  }).join("");
+  const heading = escapeHtml(paperHeading(line));
+  return `<section class="stamp-line" aria-label="${heading}">
+    <p class="stamp-line-heading">${heading}</p>
+    <p class="stamp-line-use">${useSentence(line.use)}</p>
+    <div class="paper-strip secret" aria-label="26 numbers for ${escapeHtml(line.name)}">${rows}</div>
+  </section>`;
 }
 
 function stampEntry(index: number, value: number): string {
