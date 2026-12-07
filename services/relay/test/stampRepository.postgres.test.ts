@@ -1045,6 +1045,21 @@ describe.skipIf(!databaseUrl)("Postgres stamp setup", () => {
     }
   });
 
+  it("refuses a message id that was already used and leaves the other stamp unused", async () => {
+    const book = await readyBook("same_message_id");
+    await send(book, "msg_same_id", 0, "alice");
+    await expect(send(book, "msg_same_id", 2, "alice")).rejects.toMatchObject({
+      statusCode: 409,
+      message: expect.stringContaining("message id")
+    });
+    expect(await bookStamps(book.descriptor.bundleId)).toEqual([
+      { stamp_index: 0, sender_user_id: "usr_alice", recipient_user_id: "usr_bob", message_id: "msg_same_id" },
+      { stamp_index: 1, sender_user_id: "usr_bob", recipient_user_id: "usr_alice", message_id: null },
+      { stamp_index: 2, sender_user_id: "usr_alice", recipient_user_id: "usr_bob", message_id: null }
+    ]);
+    await send(book, "msg_other_id", 2, "alice");
+  });
+
   it("finishes the book when its last stamp is used, even when the last two go together", async () => {
     for (let round = 0; round < ROUNDS; round += 1) {
       const book = await readyBook(`last_stamp_${round}`);

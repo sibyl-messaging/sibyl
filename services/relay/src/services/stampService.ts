@@ -66,7 +66,8 @@ const SEND_REFUSED: Record<StampSendRefusal, string> = {
   not_in_book: "This stamp book has no stamp with that number.",
   wrong_direction:
     "This stamp is for messages the other way. Only your friend can send with it.",
-  used: "This stamp was already used. Each stamp carries one message."
+  used: "This stamp was already used. Each stamp carries one message.",
+  duplicate_message_id: "This message id was already used. Send with a new message id."
 };
 
 export interface CreateStampBundleInput extends CreateStampBundleRequest {
