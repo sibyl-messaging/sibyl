@@ -39,7 +39,7 @@ Confidentiality depends on all of the following:
 
 1. Alice and Bob never type, photograph, say aloud near a phone, or display the readable message or stamp numbers on a networked device.
 2. The paper stays private from cameras, bystanders, coercion and theft, and used stamps are crossed out.
-3. Each stamp is used for exactly one message, by the person whose paper lines for it all say Send.
+3. Each stamp is used for exactly one message, by the person whose paper has a line for it from every part, each saying Send.
 4. For at least one part, both of its borrowed phones are honest: each runs the published page, keeps no copy of its secrets, and was not watched while numbers were on screen. Both phones of a pair know that part's numbers, so one dishonest phone gives the part away.
 5. **The people compare every part's check code**, by voice, before copying numbers, and stop on any mismatch.
 6. **The call used to compare codes does not go through either main phone.** A hacked main phone that carries the call could replay or alter what each person hears.
@@ -123,14 +123,15 @@ Two messages on one stamp leak the difference between them, which can reveal bot
 
 Three things stand against reuse:
 - Each stamp in a book carries messages one way only. The borrowed phone marks each line "Send" or "Read" from the role it locked in during the check code, and the stamp number: the person who started the setup sends with #1, #3, #5 and so on, the other person with #2, #4 and so on. Neither the relay nor a main phone chooses these labels.
-- People send only with a stamp whose lines all say Send, and cross it out after one use. The main phone reminds them and offers a stop button when a line says Read.
+- People send only with a stamp that has a line from every part they made, each saying Send, and cross it out after one use. The main phone reminds them and offers a stop button when a part is missing or says Read.
 - The relay keeps one row per stamp and stores a message only if the stamp is in the book, unused, and belongs to the sender. It marks the stamp used in the same transaction, so two sends at once cannot both win.
 
 Within one pair whose codes matched, one phone took each role, so for every stamp one person's line says Send and the other's says Read. As long as one part's pair is honest, at most one person can see Send on every line of a stamp. To get both people to send with one stamp, an attacker needs a dishonest phone in every pair, and then already knows the stamp.
 
 What a dishonest relay can still do:
 - Tell each borrowed phone a different role, part by part. Each person then sees a stamp whose lines are mixed, Send on some and Read on others. People stop, so this blocks the stamp but leaks nothing.
-- Tell the two phones of a pair a different number of stamps. Lines that one person has and the other lacks cannot be read: also a block, not a leak. A borrowed phone stops if the number changes after it first sees it.
+- Tell borrowed phones different numbers of stamps. Lines that one person has and the other lacks cannot be read: also a block, not a leak. A borrowed phone stops if the number changes after it first sees it.
+- Leave a stamp without a line from one of a person's own parts. Encoding with fewer parts would give the message only those parts' protection, which is why the rule asks for a line from every part, not just for every line present to say Send. People know how many parts they made: one per borrowed phone.
 - Suggest, alone or through a hacked main phone, a stamp that is used or marked Read. The paper is the authority: people check their lines before sending.
 
 The message signature covers the stamp number, so the relay cannot move a message to another stamp. A hacked sending phone can sign any number; the receiver then decodes nonsense, which is the same integrity gap listed below.

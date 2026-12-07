@@ -492,7 +492,7 @@ endstream
 endobj
 11 0 obj
 <<
-/Length 25790
+/Length 25782
 >>
 stream
 1 0 0 1 0 0 cm  BT /F1 12 Tf 14.4 TL ET
@@ -534,7 +534,7 @@ f*
 BT /F2 10 Tf 12 TL ET
 BT 1 0 0 1 45.35433 498.0472 Tm (SEND: real message to encoded letters) Tj T* ET
 BT /F1 8.2 Tf 9.84 TL ET
-BT 1 0 0 1 45.35433 470.5512 Tm (1. Pick a stamp whose parts all say Send. Write the message, at most 24 letters, then XX.) Tj T* ET
+BT 1 0 0 1 45.35433 470.5512 Tm (1. Use a stamp with a Send line from every part. Write up to 24 letters, then XX.) Tj T* ET
 BT 1 0 0 1 45.35433 455.5276 Tm (2. Turn the blue KEY arrow to the first number of Part 1.) Tj T* ET
 BT 1 0 0 1 45.35433 440.5039 Tm (3. Find the letter on the INNER wheel. Write the OUTER letter below it.) Tj T* ET
 BT 1 0 0 1 45.35433 425.4803 Tm (4. Do the next letter with the next number, to the end.) Tj T* ET
@@ -1294,7 +1294,7 @@ endstream
 endobj
 12 0 obj
 <<
-/Length 3408
+/Length 3472
 >>
 stream
 1 0 0 1 0 0 cm  BT /F1 12 Tf 14.4 TL ET
@@ -1365,13 +1365,14 @@ BT /F2 13 Tf 15.6 TL ET
 BT 1 0 0 1 45.35433 223.3701 Tm (6) Tj T* ET
 .066667 .066667 .066667 rg
 BT /F1 12 Tf 14.4 TL ET
-BT 1 0 0 1 70.86614 223.3701 Tm (Send only with a stamp whose parts all say Send on your paper. Use each stamp for one message, then cross it out.) Tj T* ET
+BT 1 0 0 1 70.86614 223.3701 Tm (Send only with a stamp that has a line from every part you made, each ending in Send. Use each stamp for one message, then cross it) Tj T* ET
+BT 1 0 0 1 70.86614 205.7953 Tm (out.) Tj T* ET
 .090196 .411765 .666667 rg
 BT /F2 13 Tf 15.6 TL ET
-BT 1 0 0 1 45.35433 193.3228 Tm (7) Tj T* ET
+BT 1 0 0 1 45.35433 175.748 Tm (7) Tj T* ET
 .066667 .066667 .066667 rg
 BT /F1 12 Tf 14.4 TL ET
-BT 1 0 0 1 70.86614 193.3228 Tm (If any screen asks you to break one of these rules, it is an attack. Stop, and call your friend from a phone that is not your main phone.) Tj T* ET
+BT 1 0 0 1 70.86614 175.748 Tm (If any screen asks you to break one of these rules, it is an attack. Stop, and call your friend from a phone that is not your main phone.) Tj T* ET
 .4 .4 .4 rg
 BT /F1 7.5 Tf 9 TL ET
 BT 1 0 0 1 284.8349 34.01575 Tm (Sibyl is an experimental prototype. It has not been independently security-audited.) Tj T* ET
@@ -1392,7 +1393,7 @@ xref
 0000001305 00000 n 
 0000001376 00000 n 
 0000014775 00000 n 
-0000040618 00000 n 
+0000040610 00000 n 
 trailer
 <<
 /ID 
@@ -1404,5 +1405,5 @@ trailer
 /Size 13
 >>
 startxref
-44078
+44134
 %%EOF

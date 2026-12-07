@@ -348,7 +348,7 @@ def draw_page_two(canvas: Canvas, page_size: tuple[float, float]) -> None:
         box_height,
         "SEND: real message to encoded letters",
         [
-            "1. Pick a stamp whose parts all say Send. Write the message, at most 24 letters, then XX.",
+            "1. Use a stamp with a Send line from every part. Write up to 24 letters, then XX.",
             "2. Turn the blue KEY arrow to the first number of Part 1.",
             "3. Find the letter on the INNER wheel. Write the OUTER letter below it.",
             "4. Do the next letter with the next number, to the end.",

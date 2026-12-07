@@ -835,7 +835,7 @@ class MainPhoneFlow {
       <section class="step message-step" aria-labelledby="send-title">
         <p class="eyebrow">${stampName} · Send</p>
         <h1 id="send-title">Encode with ${stampName}, every part.</h1>
-        <p class="detail">On your paper, every part of ${stampName} must end in “Send”. If any part says “Read”, stop.</p>
+        <p class="detail">On your paper, ${stampName} needs a line from every part you made, each ending in “Send”. If a part is missing or says “Read”, stop.</p>
         <p class="detail">Put this phone out of sight. Write the real message on paper, end it with XX, and encode it.</p>
         <form id="cipher-form" class="cipher-form">
           <label for="ciphertext">Encoded letters only</label>
@@ -858,7 +858,7 @@ class MainPhoneFlow {
         </form>
         <p class="detail">Sibyl fills any unused letters with random ones, so every message looks 26 letters long.</p>
         <p class="privacy-note"><strong>Never type the original message here.</strong></p>
-        <button class="text-button" id="says-read" type="button">A part says “Read”</button>
+        <button class="text-button" id="says-read" type="button">A part is missing or says “Read”</button>
         <button class="text-button" id="send-back" type="button">Back to stamp book</button>
       </section>
     `);
@@ -881,9 +881,9 @@ class MainPhoneFlow {
   }
 
   /**
-   * Paper and this phone disagree about who sends with a stamp. The borrowed
-   * phones and the relay told different stories, so no stamp of that book is
-   * safe to use.
+   * Paper and this phone disagree about a stamp: a part says Read, or a part
+   * has no line for it. The borrowed phones and the relay told different
+   * stories, so no stamp of that book is safe to use.
    */
   private stopBook(bundleId: string): void {
     const book = this.state ? knownBook(this.state.books, bundleId) : undefined;
@@ -893,7 +893,7 @@ class MainPhoneFlow {
     this.renderStampStopped(
       formatPublicStampLabel(bundleId),
       "Stamp book stopped",
-      "Your paper and this phone disagree about who sends with this stamp. Someone may have interfered."
+      "Your paper and this phone disagree about this stamp. Someone may have interfered."
     );
   }
 
