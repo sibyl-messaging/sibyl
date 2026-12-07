@@ -17,11 +17,11 @@ Sibyl explores a different boundary: people write and read the real message on p
 1. Alice and Bob start a one-to-one conversation online.
 2. Each person borrows at least two separate nearby phones and opens the printed address on each: [sibyl-helper.vercel.app](https://sibyl-helper.vercel.app).
 3. Each of Alice's borrowed phones is paired remotely with one of Bob's. The pair runs an X-Wing key exchange (X25519 plus ML-KEM-768) through the relay.
-4. Before any numbers appear, both borrowed phones of a pair show a six-digit check code. Alice and Bob read their codes to each other on a call from a phone that is not either main phone. A swapped borrowed phone makes the codes differ, and any mismatch stops the whole stamp.
-5. After a match, both borrowed phones show the same 26 random numbers, and each person copies them to paper. The relay deletes that part's key exchange once both phones confirm.
-6. Alice writes a message of up to 24 letters plus `XX` on paper and encodes it with every part of the stamp on the wheel. She types only the result into her main phone, which pads it to 26 letters and signs it.
-7. Bob's main phone checks the signature against Alice's pinned key, then shows the letters. Bob copies them and decodes them on paper.
-8. Both people cross out the stamp. It must never be reused.
+4. Before any numbers appear, both borrowed phones of a pair show a six-digit check code. Alice and Bob read their codes to each other on a call from a phone that is not either main phone. A swapped borrowed phone makes the codes differ, and any mismatch stops the whole stamp book.
+5. After a match, both borrowed phones show the same lines of 26 random numbers, one line per stamp (3 by default, up to 10). Each line is named, like `STAMP K7M2QX #1`, and marked "Send" or "Read": odd-numbered stamps carry messages from the person who started the setup, even-numbered ones carry replies. Each person copies every line to paper. The relay deletes that part's key exchange once both phones confirm.
+6. Alice writes a message of up to 24 letters plus `XX` on paper and encodes it with every part of her next "Send" stamp on the wheel. She types only the result into her main phone, which pads it to 26 letters and signs it with the stamp number.
+7. Bob's main phone checks the signature against Alice's pinned key, and that the stamp is one Alice sends with, then shows the letters. Bob copies them and decodes them on paper. Bob can send with his own stamps at the same time.
+8. Both people cross out that stamp number. It must never be reused. The stamp book lasts until every stamp is used, and either person can make more stamps at any time.
 
 The protocol uses HPKE with X-Wing, a commit-then-reveal check code, HKDF-SHA256, rejection sampling for uniform values from 0 to 25, and Ed25519 signatures for ciphertext messages. See [the Protocol v3 specification](docs/protocol-v3.md) and [threat model](docs/threat-model.md).
 
