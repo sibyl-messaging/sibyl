@@ -1,5 +1,6 @@
 import {
   STAMP_PROTOCOL_VERSION,
+  stampDirection,
   type SignedStampCiphertextMessage,
   type StampBundleDescriptor,
   type StampHelperAbortReason,
@@ -26,6 +27,7 @@ export interface CreateStampBundleRecord {
   initiatorUserId: string;
   recipientUserId: string;
   shareCount: number;
+  stampCount: number;
   expiresAtMs: number;
   pairs: StampPairCreateRecord[];
 }
@@ -58,6 +60,27 @@ export type StoredStampHelperClaim = Omit<
   "version" | "linkCode"
 >;
 
+/** Why the relay refused a message. */
+export type StampSendRefusal =
+  /** No ready book with these two people in this conversation. */
+  | "unavailable"
+  /** The book has no stamp with that index. */
+  | "not_in_book"
+  /** The stamp is for messages the other way. */
+  | "wrong_direction"
+  /** The stamp already carried a message. */
+  | "used";
+
+export type StampSendResult =
+  | { accepted: true }
+  | { accepted: false; reason: StampSendRefusal };
+
+/** A ready stamp book and which of its stamps already carried a message. */
+export interface StoredStampBook {
+  descriptor: StampBundleDescriptor;
+  usedStampIndexes: number[];
+}
+
 export interface StampRelayRepository {
   createBundle(input: CreateStampBundleRecord): Promise<StampBundleDescriptor>;
   getBundleForUser(
@@ -65,11 +88,17 @@ export interface StampRelayRepository {
     userId: string
   ): Promise<StampBundleDescriptor | null>;
   getBundleById(bundleId: string): Promise<StampBundleDescriptor | null>;
-  getLatestBundleForConversationAndUser(
+  /** The newest setup still in its window and not yet ready. */
+  getLatestSetupForConversationAndUser(
     conversationId: string,
     userId: string,
     nowMs: number
   ): Promise<StampBundleDescriptor | null>;
+  /** Every ready stamp book of a conversation that this user is part of. */
+  listReadyStampBooks(
+    conversationId: string,
+    userId: string
+  ): Promise<StoredStampBook[]>;
   getHelperSlots(
     bundleId: string,
     role: StampHelperRole
@@ -119,10 +148,13 @@ export interface StampRelayRepository {
     reason: StampHelperAbortReason,
     nowMs: number
   ): Promise<StampHelperStatus | null>;
-  consumeBundleAndStoreMessage(
-    message: SignedStampCiphertextMessage,
-    nowMs: number
-  ): Promise<boolean>;
+  /**
+   * Uses one stamp of a ready book for this message and stores the message,
+   * in one transaction. Exactly one message can ever use a stamp.
+   */
+  consumeStampAndStoreMessage(
+    message: SignedStampCiphertextMessage
+  ): Promise<StampSendResult>;
   getPendingMessages(userId: string): Promise<SignedStampCiphertextMessage[]>;
   acknowledgeMessage(messageId: string, userId: string): Promise<boolean>;
 }
@@ -133,10 +165,14 @@ interface BundleRow {
   initiator_user_id: string;
   recipient_user_id: string;
   share_count: number;
+  stamp_count: number;
   bundle_sequence: number;
   state: StampBundleDescriptor["state"];
   created_at: Date;
 }
+
+const BUNDLE_COLUMNS = `id, session_id, initiator_user_id, recipient_user_id,
+       share_count, stamp_count, bundle_sequence, state, created_at`;
 
 interface ClaimRow {
   claim_id: string;
@@ -171,6 +207,7 @@ interface HelperStatusRow {
   initiator_user_id: string | null;
   recipient_user_id: string | null;
   share_count: number | null;
+  stamp_count: number | null;
   bundle_sequence: number | null;
   bundle_state: StampBundleDescriptor["state"] | null;
   has_pending_claim: boolean;
@@ -181,6 +218,7 @@ interface MessageRow {
   id: string;
   conversation_id: string;
   bundle_id: string;
+  stamp_index: number;
   sender_user_id: string;
   recipient_user_id: string;
   ciphertext: string;
@@ -215,10 +253,9 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
         `INSERT INTO stamp_bundles (
            id, session_id, conversation_id, initiator_user_id,
            recipient_user_id, share_count, bundle_sequence, state, expires_at,
-           protocol_version
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'proposed', $8, ${PROTOCOL_VERSION})
-         RETURNING id, session_id, initiator_user_id, recipient_user_id,
-                   share_count, bundle_sequence, state, created_at`,
+           protocol_version, stamp_count
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'proposed', $8, ${PROTOCOL_VERSION}, $9)
+         RETURNING ${BUNDLE_COLUMNS}`,
         [
           input.bundleId,
           input.sessionId,
@@ -227,7 +264,8 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
           input.recipientUserId,
           input.shareCount,
           bundleSequence,
-          new Date(input.expiresAtMs).toISOString()
+          new Date(input.expiresAtMs).toISOString(),
+          input.stampCount
         ]
       );
       for (const pair of input.pairs) {
@@ -254,18 +292,17 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
     return this.queryBundle(bundleId);
   }
 
-  async getLatestBundleForConversationAndUser(
+  async getLatestSetupForConversationAndUser(
     conversationId: string,
     userId: string,
     nowMs: number
   ): Promise<StampBundleDescriptor | null> {
     const result = await this.pool.query<BundleRow>(
-      `SELECT id, session_id, initiator_user_id, recipient_user_id,
-              share_count, bundle_sequence, state, created_at
+      `SELECT ${BUNDLE_COLUMNS}
        FROM stamp_bundles
        WHERE conversation_id = $1
          AND ($2 = initiator_user_id OR $2 = recipient_user_id)
-         AND state IN ('proposed', 'pairing', 'ready')
+         AND state IN ('proposed', 'pairing')
          AND expires_at > $3
          AND protocol_version = ${PROTOCOL_VERSION}
        ORDER BY created_at DESC
@@ -273,6 +310,34 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
       [conversationId, userId, new Date(nowMs).toISOString()]
     );
     return result.rows[0] ? mapBundleRow(result.rows[0]) : null;
+  }
+
+  async listReadyStampBooks(
+    conversationId: string,
+    userId: string
+  ): Promise<StoredStampBook[]> {
+    // No setup window here: a ready book lasts until every stamp is used.
+    const result = await this.pool.query<BundleRow & { used_stamp_indexes: number[] }>(
+      `SELECT ${BUNDLE_COLUMNS},
+              ARRAY(
+                SELECT stamp.stamp_index
+                FROM stamp_book_stamps stamp
+                WHERE stamp.bundle_id = stamp_bundles.id
+                  AND stamp.consumed_at IS NOT NULL
+                ORDER BY stamp.stamp_index
+              ) AS used_stamp_indexes
+       FROM stamp_bundles
+       WHERE conversation_id = $1
+         AND ($2 = initiator_user_id OR $2 = recipient_user_id)
+         AND state = 'ready'
+         AND protocol_version = ${PROTOCOL_VERSION}
+       ORDER BY created_at ASC, id ASC`,
+      [conversationId, userId]
+    );
+    return result.rows.map((row) => ({
+      descriptor: mapBundleRow(row),
+      usedStampIndexes: row.used_stamp_indexes.map(Number)
+    }));
   }
 
   async getHelperSlots(
@@ -606,6 +671,7 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
               bundle.initiator_user_id,
               bundle.recipient_user_id,
               bundle.share_count,
+              bundle.stamp_count,
               bundle.bundle_sequence,
               bundle.state AS bundle_state,
               EXISTS (
@@ -792,7 +858,7 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
         "pair.id = $1 AND pair.state = 'confirmed'",
         [pairId]
       );
-      await client.query(
+      const ready = await client.query<BookStampsBundleRow>(
         `UPDATE stamp_bundles bundle
          SET state = 'ready'
          FROM stamp_helper_pairs current_pair
@@ -804,9 +870,15 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
              FROM stamp_helper_pairs pair
              WHERE pair.bundle_id = bundle.id
                AND pair.state <> 'confirmed'
-           )`,
+           )
+         RETURNING bundle.id, bundle.initiator_user_id,
+                   bundle.recipient_user_id, bundle.stamp_count`,
         [pairId]
       );
+      // The stamps of the book exist from the moment it is ready.
+      if (ready.rows[0]) {
+        await insertBookStamps(client, ready.rows[0]);
+      }
       await client.query("COMMIT");
     } catch (error) {
       await client.query("ROLLBACK");
@@ -883,52 +955,96 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
     return this.getHelperStatus(tokenHash, nowMs);
   }
 
-  async consumeBundleAndStoreMessage(
-    message: SignedStampCiphertextMessage,
-    nowMs: number
-  ): Promise<boolean> {
+  async consumeStampAndStoreMessage(
+    message: SignedStampCiphertextMessage
+  ): Promise<StampSendResult> {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
+      // Sends on one book run one at a time, so when two sends use the last
+      // two stamps together, the second one sees the first and marks the
+      // book consumed. The stamp UPDATE below is what makes a stamp single
+      // use: under READ COMMITTED it re-reads the row after any concurrent
+      // send on the same stamp commits, and then matches nothing.
+      const locked = await client.query<
+        BookStampsBundleRow & { conversation_id: string; state: StampBundleDescriptor["state"] }
+      >(
+        `SELECT id, conversation_id, initiator_user_id, recipient_user_id,
+                stamp_count, state
+         FROM stamp_bundles
+         WHERE id = $1
+           AND protocol_version = $2
+         FOR UPDATE`,
+        [message.bundleId, message.version]
+      );
+      const bundle = locked.rows[0];
+      const refuse = async (reason: StampSendRefusal): Promise<StampSendResult> => {
+        await client.query("ROLLBACK");
+        return { accepted: false, reason };
+      };
+      // No setup window here: a ready book lasts until every stamp is used.
+      if (
+        !bundle ||
+        bundle.state !== "ready" ||
+        bundle.conversation_id !== message.conversationId ||
+        message.senderUserId === message.recipientUserId ||
+        ![bundle.initiator_user_id, bundle.recipient_user_id].includes(message.senderUserId) ||
+        ![bundle.initiator_user_id, bundle.recipient_user_id].includes(message.recipientUserId)
+      ) {
+        return refuse("unavailable");
+      }
+      if (message.stampIndex >= bundle.stamp_count) {
+        return refuse("not_in_book");
+      }
+      const direction = stampDirection(
+        {
+          initiatorUserId: bundle.initiator_user_id,
+          recipientUserId: bundle.recipient_user_id
+        },
+        message.stampIndex
+      );
+      if (
+        direction.senderUserId !== message.senderUserId ||
+        direction.recipientUserId !== message.recipientUserId
+      ) {
+        return refuse("wrong_direction");
+      }
+      // A book made ready before stamp rows existed gets them now: a book of
+      // stamp_count stamps, which is 1 for those books.
+      await insertBookStamps(client, bundle);
       const consumed = await client.query(
-        `UPDATE stamp_bundles
-         SET state = 'consumed',
-             consumed_message_id = $1,
-             consumed_at = NOW(),
-             finished_at = NOW()
-         WHERE id = $2
-           AND conversation_id = $3
-           AND initiator_user_id = $4
+        `UPDATE stamp_book_stamps
+         SET consumed_at = NOW(),
+             message_id = $3
+         WHERE bundle_id = $1
+           AND stamp_index = $2
+           AND sender_user_id = $4
            AND recipient_user_id = $5
-           AND state = 'ready'
-           AND expires_at > $6
-           AND protocol_version = $7
-         RETURNING id`,
+           AND consumed_at IS NULL
+         RETURNING stamp_index`,
         [
-          message.messageId,
           message.bundleId,
-          message.conversationId,
+          message.stampIndex,
+          message.messageId,
           message.senderUserId,
-          message.recipientUserId,
-          new Date(nowMs).toISOString(),
-          message.version
+          message.recipientUserId
         ]
       );
       if (!consumed.rowCount) {
-        await client.query("ROLLBACK");
-        return false;
+        return refuse("used");
       }
       await client.query(
         `INSERT INTO stamp_messages (
-           id, version, conversation_id, bundle_id, sender_user_id,
-           recipient_user_id, ciphertext, sender_signing_key_id,
-           signature, client_created_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+           id, version, conversation_id, bundle_id, stamp_index,
+           sender_user_id, recipient_user_id, ciphertext,
+           sender_signing_key_id, signature, client_created_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
         [
           message.messageId,
           message.version,
           message.conversationId,
           message.bundleId,
+          message.stampIndex,
           message.senderUserId,
           message.recipientUserId,
           message.ciphertext,
@@ -937,8 +1053,24 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
           new Date(message.createdAtMs).toISOString()
         ]
       );
+      // The book is finished once its last stamp is used.
+      await client.query(
+        `UPDATE stamp_bundles
+         SET state = 'consumed',
+             consumed_at = NOW(),
+             finished_at = NOW()
+         WHERE id = $1
+           AND state = 'ready'
+           AND NOT EXISTS (
+             SELECT 1
+             FROM stamp_book_stamps stamp
+             WHERE stamp.bundle_id = $1
+               AND stamp.consumed_at IS NULL
+           )`,
+        [message.bundleId]
+      );
       await client.query("COMMIT");
-      return true;
+      return { accepted: true };
     } catch (error) {
       await client.query("ROLLBACK");
       throw error;
@@ -949,9 +1081,9 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
 
   async getPendingMessages(userId: string): Promise<SignedStampCiphertextMessage[]> {
     const result = await this.pool.query<MessageRow>(
-      `SELECT version, id, conversation_id, bundle_id, sender_user_id,
-              recipient_user_id, ciphertext, client_created_at,
-              sender_signing_key_id, signature
+      `SELECT version, id, conversation_id, bundle_id, stamp_index,
+              sender_user_id, recipient_user_id, ciphertext,
+              client_created_at, sender_signing_key_id, signature
        FROM stamp_messages
        WHERE recipient_user_id = $1
          AND acknowledged_at IS NULL
@@ -964,8 +1096,7 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
 
   /**
    * The recipient has the message, so the relay deletes it. Single use does
-   * not depend on this row: the bundle stays "consumed", and only a "ready"
-   * bundle accepts a message.
+   * not depend on this row: its stamp stays used in stamp_book_stamps.
    */
   async acknowledgeMessage(messageId: string, userId: string): Promise<boolean> {
     const deleted = await this.pool.query(
@@ -977,10 +1108,14 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
     if (deleted.rowCount) {
       return true;
     }
-    // A repeated acknowledgement. The message is gone, but the bundle it used
-    // still names it.
+    // A repeated acknowledgement. The message is gone, but the stamp it used
+    // still names it (or, before stamp books, the bundle).
     const consumed = await this.pool.query(
       `SELECT 1
+       FROM stamp_book_stamps
+       WHERE message_id = $1 AND recipient_user_id = $2
+       UNION ALL
+       SELECT 1
        FROM stamp_bundles
        WHERE consumed_message_id = $1 AND recipient_user_id = $2`,
       [messageId, userId]
@@ -1015,8 +1150,7 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
       : "";
     if (userId) values.push(userId);
     const result = await this.pool.query<BundleRow>(
-      `SELECT id, session_id, initiator_user_id, recipient_user_id,
-              share_count, bundle_sequence, state, created_at
+      `SELECT ${BUNDLE_COLUMNS}
        FROM stamp_bundles
        WHERE id = $1
          AND protocol_version = ${PROTOCOL_VERSION}
@@ -1082,6 +1216,47 @@ export async function wipePairKeys(
   return result.rows[0]?.pairs ?? 0;
 }
 
+interface BookStampsBundleRow {
+  id: string;
+  initiator_user_id: string;
+  recipient_user_id: string;
+  stamp_count: number;
+}
+
+/**
+ * Makes the stamp rows of a ready book: one per stamp, each with the sender
+ * and recipient the protocol's direction rule gives it. Rows that exist are
+ * left alone. Call inside the transaction that holds the bundle's lock.
+ */
+async function insertBookStamps(
+  client: PoolClient,
+  bundle: BookStampsBundleRow
+): Promise<void> {
+  const people = {
+    initiatorUserId: bundle.initiator_user_id,
+    recipientUserId: bundle.recipient_user_id
+  };
+  const indexes: number[] = [];
+  const senders: string[] = [];
+  const recipients: string[] = [];
+  for (let stampIndex = 0; stampIndex < bundle.stamp_count; stampIndex += 1) {
+    const direction = stampDirection(people, stampIndex);
+    indexes.push(stampIndex);
+    senders.push(direction.senderUserId);
+    recipients.push(direction.recipientUserId);
+  }
+  await client.query(
+    `INSERT INTO stamp_book_stamps (
+       bundle_id, stamp_index, sender_user_id, recipient_user_id
+     )
+     SELECT $1, stamp.stamp_index, stamp.sender_user_id, stamp.recipient_user_id
+     FROM unnest($2::SMALLINT[], $3::TEXT[], $4::TEXT[])
+       AS stamp(stamp_index, sender_user_id, recipient_user_id)
+     ON CONFLICT (bundle_id, stamp_index) DO NOTHING`,
+    [bundle.id, indexes, senders, recipients]
+  );
+}
+
 async function lockBundleForHelper(
   client: PoolClient,
   tokenHash: string
@@ -1107,6 +1282,7 @@ function mapBundleRow(row: BundleRow): StampBundleDescriptor {
     initiatorUserId: row.initiator_user_id,
     recipientUserId: row.recipient_user_id,
     shareCount: row.share_count,
+    stampCount: row.stamp_count,
     bundleSequence: row.bundle_sequence,
     createdAtMs: row.created_at.getTime(),
     state: row.state
@@ -1178,6 +1354,7 @@ function mapHelperStatusRow(row: HelperStatusRow): StampHelperStatus {
     shareIndex: row.share_index,
     role: row.role,
     shareContext,
+    stampCount: attached ? row.stamp_count : null,
     ownHpkePublicKey: row.own_public_key,
     peerHpkePublicKey: row.peer_public_key,
     hpkeEncapsulation: row.hpke_encapsulation,
@@ -1196,6 +1373,7 @@ function mapMessageRow(row: MessageRow): SignedStampCiphertextMessage {
     messageId: row.id,
     conversationId: row.conversation_id,
     bundleId: row.bundle_id,
+    stampIndex: row.stamp_index,
     senderUserId: row.sender_user_id,
     recipientUserId: row.recipient_user_id,
     ciphertext: row.ciphertext,

@@ -14,8 +14,10 @@ import {
   registerStampHelperRequestSchema,
   revealStampHelperCheckNonceRequestSchema,
   signedStampCiphertextMessageSchema,
+  stampBookListSchema,
   stampBundleDescriptorSchema,
   stampBundleSetupSchema,
+  stampDirection,
   stampHelperCapabilityRequestSchema,
   stampHelperAttachmentClaimSchema,
   stampHelperAttachmentClaimStatusSchema,
@@ -33,6 +35,7 @@ import {
   type RegisterStampHelperRequest,
   type RevealStampHelperCheckNonceRequest,
   type SignedStampCiphertextMessage,
+  type StampBookList,
   type StampBundleDescriptor,
   type StampBundleSetup,
   type StampHelperAttachmentClaim,
@@ -48,12 +51,23 @@ import { HttpError } from "../utils/httpError.js";
 import { nextId } from "../utils/ids.js";
 import type {
   CreateStampBundleRecord,
-  StampRelayRepository
+  StampRelayRepository,
+  StampSendRefusal
 } from "./stampRepository.js";
 
 const HELPER_SETUP_TTL_MS = 30 * 60 * 1000;
 const REVEAL_REFUSED =
   "A check can be revealed only once, after both helpers join and the HPKE encapsulation is published";
+
+// Shown on the sending main phone, so in the app's own words.
+const SEND_REFUSED: Record<StampSendRefusal, string> = {
+  unavailable:
+    "This stamp book is not ready, is used up, or is not between you two.",
+  not_in_book: "This stamp book has no stamp with that number.",
+  wrong_direction:
+    "This stamp is for messages the other way. Only your friend can send with it.",
+  used: "This stamp was already used. Each stamp carries one message."
+};
 
 export interface CreateStampBundleInput extends CreateStampBundleRequest {
   initiatorUserId: string;
@@ -95,7 +109,8 @@ export class StampService {
   async createBundle(input: CreateStampBundleInput): Promise<CreatedStampBundle> {
     const request = createStampBundleRequestSchema.parse({
       conversationId: input.conversationId,
-      shareCount: input.shareCount
+      shareCount: input.shareCount,
+      stampCount: input.stampCount
     });
     if (input.initiatorUserId === input.recipientUserId) {
       throw new HttpError(400, "A stamp bundle requires two different users");
@@ -113,6 +128,7 @@ export class StampService {
       initiatorUserId: input.initiatorUserId,
       recipientUserId: input.recipientUserId,
       shareCount: request.shareCount,
+      stampCount: request.stampCount,
       expiresAtMs,
       pairs: []
     };
@@ -158,11 +174,12 @@ export class StampService {
     return stampBundleDescriptorSchema.parse(descriptor);
   }
 
+  /** The setup of this conversation still being made, if any. */
   async getActiveBundle(
     conversationId: string,
     userId: string
   ): Promise<StampBundleSetup | null> {
-    const descriptor = await this.repository.getLatestBundleForConversationAndUser(
+    const descriptor = await this.repository.getLatestSetupForConversationAndUser(
       conversationId,
       userId,
       this.now()
@@ -185,6 +202,31 @@ export class StampService {
       descriptor,
       helperSlots,
       completedShareIndexes
+    });
+  }
+
+  /**
+   * Every ready stamp book of a conversation, oldest first, with each
+   * stamp's direction and whether it was used. The caller must already be
+   * known to be a member of the conversation.
+   */
+  async listStampBooks(
+    conversationId: string,
+    userId: string
+  ): Promise<StampBookList> {
+    const books = await this.repository.listReadyStampBooks(conversationId, userId);
+    return stampBookListSchema.parse({
+      books: books.map(({ descriptor, usedStampIndexes }) => {
+        const used = new Set(usedStampIndexes);
+        return {
+          descriptor,
+          stamps: Array.from({ length: descriptor.stampCount }, (_, stampIndex) => ({
+            stampIndex,
+            ...stampDirection(descriptor, stampIndex),
+            used: used.has(stampIndex)
+          }))
+        };
+      })
     });
   }
 
@@ -467,15 +509,9 @@ export class StampService {
     if (!verifyStampCiphertextMessageSignature(message, publicKey)) {
       throw new HttpError(401, "Invalid ciphertext message signature");
     }
-    const accepted = await this.repository.consumeBundleAndStoreMessage(
-      message,
-      this.now()
-    );
-    if (!accepted) {
-      throw new HttpError(
-        409,
-        "Stamp bundle is unavailable, expired, mismatched, or already consumed"
-      );
+    const result = await this.repository.consumeStampAndStoreMessage(message);
+    if (!result.accepted) {
+      throw new HttpError(409, SEND_REFUSED[result.reason]);
     }
     return message;
   }

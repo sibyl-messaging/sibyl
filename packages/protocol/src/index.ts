@@ -14,3 +14,4 @@ export * from "./stamp/padding.js";
 export * from "./stamp/lifecycle.js";
 export * from "./stamp/message.js";
 export * from "./stamp/label.js";
+export * from "./stamp/direction.js";

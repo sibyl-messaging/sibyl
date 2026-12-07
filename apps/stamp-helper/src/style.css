@@ -722,3 +722,30 @@ body.veiled .shell {
   user-select: none;
   -webkit-touch-callout: none;
 }
+
+/* One stamp of the book: what to write on paper, send or read, then the
+   numbers. */
+.stamp-line {
+  width: 100%;
+  margin-top: 32px;
+  text-align: left;
+}
+
+.stamp-line-heading {
+  margin: 0;
+  color: #17201b;
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+.stamp-line-use {
+  margin: 4px 0 0;
+  color: #1f6b4f;
+  font-size: 18px;
+  font-weight: 800;
+}
+
+.stamp-line .paper-strip {
+  margin-top: 12px;
+}

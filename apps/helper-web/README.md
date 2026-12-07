@@ -4,12 +4,13 @@ This is the Protocol v3 main-phone browser application. It contains the main-pho
 
 > **Experimental and unaudited:** do not use this prototype for real secrets or personal safety.
 
-On the borrowed-phone page, a phone creates an ephemeral X-Wing key (X25519 plus ML-KEM-768) locally, shows a public-only QR to the main phone, and derives one 26-number paper share with its remote partner. Both borrowed phones commit to a random value before the exchange and show a six-digit check code that the two people compare by voice. The numbers appear only after the codes match.
+On the borrowed-phone page, a phone creates an ephemeral X-Wing key (X25519 plus ML-KEM-768) locally, shows a public-only QR to the main phone, and derives one 26-number line per stamp of the stamp book with its remote partner. Both borrowed phones commit to a random value before the exchange and show a six-digit check code that the two people compare by voice. The numbers appear only after the codes match.
 
 The main phone:
 
 - keeps its signing key as a non-extractable WebCrypto Ed25519 key in IndexedDB (`src/deviceKeys.ts`). Keys saved in localStorage by older versions move there on the next sign-in, and the old copy is deleted. Browsers without WebCrypto Ed25519 are refused.
 - pins the friend's signing keys on first contact and refuses any message whose signature, sender, recipient, or stamp does not match (`src/friendKeys.ts`). The letters of a refused message are never shown.
+- pins each stamp book the first time it sees the setup: the two people and the number of stamps (`src/stampBook.ts`). It picks stamps to send with, and checks stamps it receives on, from that copy and the shared direction rule (`stampSenderRole` in `@sibyl/protocol`), never from the relay. It also remembers the stamps it used, so it never offers or accepts one twice, whatever the relay says.
 - retries waits that lose the connection, with backoff and a reconnect banner (`src/repeat.ts`).
 
 This stops a copied storage file or a relay that turns malicious later. It adds little against a fully hacked main phone, which can still ask the browser to sign while the page is open.

@@ -6,6 +6,10 @@ import {
 } from "../stamp/check.js";
 import { encodeStampShareContext } from "../stamp/canonical.js";
 import {
+  STAMP_MAX_STAMP_COUNT,
+  STAMP_MIN_STAMP_COUNT
+} from "../stamp/constants.js";
+import {
   stampHelperStatusSchema,
   type StampHelperRole,
   type StampHelperStatus,
@@ -37,7 +41,17 @@ export type PairingAction =
   | { type: "failed"; failure: PairingFailure; detail: string };
 
 export type TypedCodeResult =
-  | { result: "match"; stamps: StampShare[] }
+  | {
+      result: "match";
+      /** One line per stamp, in stamp order. */
+      stamps: StampShare[];
+      /**
+       * The side this phone latched. With stampSenderRole it says which
+       * lines this person sends with and which they read with. It comes from
+       * the frozen view the check code covers, never from a later status.
+       */
+      role: StampHelperRole;
+    }
   | { result: "retry" }
   | { result: "mismatch" }
   | { result: "incomplete" };
@@ -77,10 +91,23 @@ export class HelperPairing {
   private released = false;
   private failure: { failure: PairingFailure; detail: string } | null = null;
 
+  /**
+   * `stampCount` is how many stamps the setup makes, from the first status
+   * that names it. It never changes afterwards: a status that names another
+   * count is treated as tampering.
+   */
   constructor(
     private readonly session: HelperCryptoSession,
     private readonly stampCount = 1
-  ) {}
+  ) {
+    if (
+      !Number.isInteger(stampCount) ||
+      stampCount < STAMP_MIN_STAMP_COUNT ||
+      stampCount > STAMP_MAX_STAMP_COUNT
+    ) {
+      throw new Error("Stamp count is out of range");
+    }
+  }
 
   /** Feed every status the relay returns, in order. */
   async observe(rawStatus: StampHelperStatus, nowMs: number): Promise<PairingAction> {
@@ -101,6 +128,9 @@ export class HelperPairing {
       status.ownHpkePublicKey !== bytesToBase64(this.session.publicKey)
     ) {
       return this.fail("tampered", "This phone's key was changed on the way.");
+    }
+    if (status.stampCount !== null && status.stampCount !== this.stampCount) {
+      return this.fail("tampered", "The number of stamps changed after it was shown.");
     }
     if (!this.released && nowMs >= status.expiresAtMs) {
       return this.fail("expired", "This stamp setup ran out of time.");
@@ -165,7 +195,11 @@ export class HelperPairing {
     const encoder = new TextEncoder();
     if (bytesEqual(encoder.encode(normalized), encoder.encode(this.checkCode))) {
       this.released = true;
-      return { result: "match", stamps: this.secrets.stamps.map((stamp) => [...stamp]) };
+      return {
+        result: "match",
+        stamps: this.secrets.stamps.map((stamp) => [...stamp]),
+        role: this.latched!.role
+      };
     }
     this.codeAttempts += 1;
     if (this.codeAttempts < MAX_CODE_ATTEMPTS) {
@@ -197,7 +231,8 @@ export class HelperPairing {
       !status.shareContext ||
       !status.pairId ||
       !status.bundleId ||
-      status.shareIndex === null
+      status.shareIndex === null ||
+      status.stampCount === null
     ) {
       return this.fail("tampered", "The relay left out part of the setup.");
     }

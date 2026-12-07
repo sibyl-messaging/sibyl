@@ -40,6 +40,17 @@ let service: StampService;
 const extraSchemas: { name: string; pool: Pool }[] = [];
 
 const ALICE: AuthContext = { userId: "usr_alice", username: "alice", deviceId: "dev_alice" };
+const BOB: AuthContext = { userId: "usr_bob", username: "bob", deviceId: "dev_bob" };
+
+function signingKeys() {
+  const privateKey = randomBytes(32);
+  return {
+    privateKey,
+    publicKey: Buffer.from(ed25519.getPublicKey(privateKey)).toString("base64")
+  };
+}
+
+const SIGNING = { alice: signingKeys(), bob: signingKeys() };
 
 interface Helper {
   registrationToken: string;
@@ -71,11 +82,12 @@ async function createConversation(name: string, db: Pool = pool): Promise<string
   return conversationId;
 }
 
-async function createBundle(name: string) {
+async function createBundle(name: string, stampCount?: number) {
   const conversationId = await createConversation(name);
   const created = await service.createBundle({
     conversationId,
     shareCount: 2,
+    stampCount,
     initiatorUserId: "usr_alice",
     recipientUserId: "usr_bob"
   });
@@ -129,8 +141,8 @@ async function reveal(helper: Helper) {
 }
 
 /** Every pair attached, encapsulated, and revealed: ready to confirm. */
-async function prepareConfirmableBundle(name: string) {
-  const created = await createBundle(name);
+async function prepareConfirmableBundle(name: string, stampCount?: number) {
+  const created = await createBundle(name, stampCount);
   const helpers: Helper[] = [];
   for (let index = 0; index < created.initiatorSlots.length; index += 1) {
     const initiator = await registerAndAttach(created.initiatorSlots[index]!, "usr_alice");
@@ -267,6 +279,7 @@ function signedMessage(
       messageId,
       conversationId: created.conversationId,
       bundleId: created.descriptor.bundleId,
+      stampIndex: 0,
       senderUserId: "usr_alice",
       recipientUserId: "usr_bob",
       ciphertext: "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
@@ -275,6 +288,98 @@ function signedMessage(
     },
     privateKey
   );
+}
+
+interface BookRef {
+  conversationId: string;
+  descriptor: { bundleId: string };
+}
+
+/** A message on one stamp of a book, signed by the person named. */
+function bookMessage(
+  book: BookRef,
+  messageId: string,
+  stampIndex: number,
+  from: "alice" | "bob"
+) {
+  const fromAlice = from === "alice";
+  return signStampCiphertextMessage(
+    {
+      version: STAMP_PROTOCOL_VERSION,
+      messageId,
+      conversationId: book.conversationId,
+      bundleId: book.descriptor.bundleId,
+      stampIndex,
+      senderUserId: fromAlice ? "usr_alice" : "usr_bob",
+      recipientUserId: fromAlice ? "usr_bob" : "usr_alice",
+      ciphertext: "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      createdAtMs: Date.now(),
+      senderSigningKeyId: fromAlice ? ALICE.deviceId : BOB.deviceId
+    },
+    SIGNING[from].privateKey
+  );
+}
+
+function send(
+  book: BookRef,
+  messageId: string,
+  stampIndex: number,
+  from: "alice" | "bob",
+  stamps: StampService = service
+) {
+  return stamps.acceptMessage(
+    bookMessage(book, messageId, stampIndex, from),
+    from === "alice" ? ALICE : BOB,
+    SIGNING[from].publicKey
+  );
+}
+
+/** A book of `stampCount` stamps whose every part is confirmed. */
+async function readyBook(name: string, stampCount = 3) {
+  const { created, helpers } = await prepareConfirmableBundle(name, stampCount);
+  for (const helper of helpers) await confirm(helper);
+  return created;
+}
+
+async function bookStamps(bundleId: string, db: Pool = pool) {
+  const result = await db.query<{
+    stamp_index: number;
+    sender_user_id: string;
+    recipient_user_id: string;
+    message_id: string | null;
+  }>(
+    `SELECT stamp_index, sender_user_id, recipient_user_id, message_id
+     FROM stamp_book_stamps
+     WHERE bundle_id = $1
+     ORDER BY stamp_index`,
+    [bundleId]
+  );
+  return result.rows;
+}
+
+/** The parts of the schema that stamp books added. */
+async function stampBookSchema() {
+  const check = async (table: string, name: string) =>
+    (
+      await pool.query<{ definition: string }>(
+        `SELECT pg_get_constraintdef(oid) AS definition
+         FROM pg_constraint
+         WHERE conrelid = $1::regclass AND conname = $2`,
+        [table, name]
+      )
+    ).rows[0]?.definition ?? null;
+  const present = async (sql: string, values: unknown[]) =>
+    Boolean((await pool.query(sql, values)).rowCount);
+  return {
+    stampCountCheck: await check("stamp_bundles", "stamp_bundles_stamp_count_check"),
+    stampIndexCheck: await check("stamp_messages", "stamp_messages_stamp_index_check"),
+    oneMessagePerBundle: (await check("stamp_messages", "stamp_messages_bundle_id_key")) !== null,
+    oneMessagePerStamp: await present(
+      "SELECT 1 FROM pg_indexes WHERE indexname = $1 AND schemaname = current_schema()",
+      ["stamp_messages_bundle_stamp_idx"]
+    ),
+    stampTable: await present("SELECT to_regclass('stamp_book_stamps') AS t WHERE to_regclass('stamp_book_stamps') IS NOT NULL", [])
+  };
 }
 
 async function versionCheck(): Promise<{ oid: number; definition: string }> {
@@ -357,6 +462,34 @@ describe.skipIf(!databaseUrl)("Postgres stamp setup", () => {
     expect((await versionCheck()).oid).toBe(upgraded.oid);
     await expect(ensureDatabaseSchema(pool)).resolves.toBe(true);
     await expect(ensureDatabaseSchema(pool)).resolves.toBe(false);
+
+    // A database made before stamp books: one message per bundle, no stamp
+    // count, no stamp rows. The file brings it up to date.
+    const current = await stampBookSchema();
+    expect(current).toEqual({
+      stampCountCheck: "CHECK (((stamp_count >= 1) AND (stamp_count <= 10)))",
+      stampIndexCheck: "CHECK (((stamp_index >= 0) AND (stamp_index <= 9)))",
+      oneMessagePerBundle: false,
+      oneMessagePerStamp: true,
+      stampTable: true
+    });
+    await pool.query(
+      `ALTER TABLE stamp_messages DROP COLUMN stamp_index;
+       ALTER TABLE stamp_messages
+         ADD CONSTRAINT stamp_messages_bundle_id_key UNIQUE (bundle_id);
+       ALTER TABLE stamp_bundles DROP COLUMN stamp_count;
+       DROP TABLE stamp_book_stamps`
+    );
+    expect(await stampBookSchema()).toEqual({
+      stampCountCheck: null,
+      stampIndexCheck: null,
+      oneMessagePerBundle: true,
+      oneMessagePerStamp: false,
+      stampTable: false
+    });
+    await pool.query("DELETE FROM schema_meta");
+    await expect(ensureDatabaseSchema(pool)).resolves.toBe(true);
+    expect(await stampBookSchema()).toEqual(current);
   });
 
   it("becomes ready when every helper confirms at the same moment", async () => {
@@ -660,12 +793,12 @@ describe.skipIf(!databaseUrl)("Postgres stamp setup", () => {
         },
         userId
       );
-      await service.approveAttachmentClaim({
+      const approved = await service.approveAttachmentClaim({
         registrationToken: registration.registrationToken,
         linkCode
       });
       phones.push({
-        pairing: new HelperPairing(session),
+        pairing: new HelperPairing(session, approved.helper.stampCount!),
         token: registration.registrationToken,
         last: null
       });
@@ -764,7 +897,7 @@ describe.skipIf(!databaseUrl)("Postgres stamp setup", () => {
   });
 
   it("deletes a message when it is acknowledged and never lets its stamp send again", async () => {
-    const { created, helpers } = await prepareConfirmableBundle("ack");
+    const { created, helpers } = await prepareConfirmableBundle("ack", 1);
     for (const helper of helpers) await confirm(helper);
     const bundleId = created.descriptor.bundleId;
     const privateKey = randomBytes(32);
@@ -789,8 +922,8 @@ describe.skipIf(!databaseUrl)("Postgres stamp setup", () => {
       service.acknowledgeMessage("msg_never_sent", "usr_bob")
     ).rejects.toMatchObject({ statusCode: 404 });
 
-    // With the message row gone, the bundle alone still blocks a second use,
-    // whether the message id is new or the same one again.
+    // With the message row gone, the used stamp alone still blocks a second
+    // use, whether the message id is new or the same one again.
     for (const messageId of ["msg_ack_second", message.messageId]) {
       await expect(
         service.acceptMessage(signedMessage(created, messageId, privateKey), ALICE, signingPublicKey)
@@ -800,8 +933,241 @@ describe.skipIf(!databaseUrl)("Postgres stamp setup", () => {
       "SELECT state, consumed_message_id FROM stamp_bundles WHERE id = $1",
       [bundleId]
     );
-    expect(bundle.rows[0]).toEqual({ state: "consumed", consumed_message_id: "msg_ack_first" });
+    expect(bundle.rows[0]).toEqual({ state: "consumed", consumed_message_id: null });
+    expect(await bookStamps(bundleId)).toEqual([
+      {
+        stamp_index: 0,
+        sender_user_id: "usr_alice",
+        recipient_user_id: "usr_bob",
+        message_id: "msg_ack_first"
+      }
+    ]);
     expect((await messageRows()).rowCount).toBe(0);
+  });
+
+  it("makes one stamp row per stamp, each with its direction, when the book becomes ready", async () => {
+    const { created, helpers } = await prepareConfirmableBundle("book_rows", 4);
+    for (const helper of helpers.slice(0, -1)) await confirm(helper);
+    expect(await bookStamps(created.descriptor.bundleId)).toEqual([]);
+    await confirm(helpers.at(-1)!);
+    const alice = { sender_user_id: "usr_alice", recipient_user_id: "usr_bob", message_id: null };
+    const bob = { sender_user_id: "usr_bob", recipient_user_id: "usr_alice", message_id: null };
+    expect(await bookStamps(created.descriptor.bundleId)).toEqual([
+      { stamp_index: 0, ...alice },
+      { stamp_index: 1, ...bob },
+      { stamp_index: 2, ...alice },
+      { stamp_index: 3, ...bob }
+    ]);
+    const helperStatus = await status(helpers[1]!);
+    expect(helperStatus.stampCount).toBe(4);
+  });
+
+  it("lets both people send at the same moment, each with their own stamp", async () => {
+    for (let round = 0; round < ROUNDS; round += 1) {
+      const book = await readyBook(`both_send_${round}`);
+      const [fromAlice, fromBob] = await Promise.all([
+        send(book, `msg_both_alice_${round}`, 0, "alice"),
+        send(book, `msg_both_bob_${round}`, 1, "bob")
+      ]);
+      expect([fromAlice.stampIndex, fromBob.stampIndex]).toEqual([0, 1]);
+      const toBob = await service.getPendingMessages("usr_bob");
+      const toAlice = await service.getPendingMessages("usr_alice");
+      expect(toBob.find((message) => message.messageId === `msg_both_alice_${round}`)).toMatchObject({
+        stampIndex: 0,
+        senderUserId: "usr_alice"
+      });
+      expect(toAlice.find((message) => message.messageId === `msg_both_bob_${round}`)).toMatchObject({
+        stampIndex: 1,
+        senderUserId: "usr_bob"
+      });
+      expect((await bundleRow(book.descriptor.bundleId)).state).toBe("ready");
+      const listed = await service.listStampBooks(book.conversationId, "usr_bob");
+      expect(listed.books.map((item) => item.stamps.map((stamp) => stamp.used))).toEqual([
+        [true, true, false]
+      ]);
+    }
+  });
+
+  it("refuses a stamp that is for messages the other way, or not in the book", async () => {
+    const book = await readyBook("wrong_way");
+    await expect(send(book, "msg_wrong_alice", 1, "alice")).rejects.toMatchObject({
+      statusCode: 409,
+      message: expect.stringContaining("other way")
+    });
+    await expect(send(book, "msg_wrong_bob", 0, "bob")).rejects.toMatchObject({
+      statusCode: 409,
+      message: expect.stringContaining("other way")
+    });
+    await expect(send(book, "msg_wrong_missing", 4, "alice")).rejects.toMatchObject({
+      statusCode: 409,
+      message: expect.stringContaining("no stamp with that number")
+    });
+    // Signed as Alice to herself: not between the two people of the book.
+    const toSelf = signStampCiphertextMessage(
+      {
+        ...(({ signature: _signature, ...rest }) => rest)(bookMessage(book, "msg_wrong_self", 0, "alice")),
+        recipientUserId: "usr_alice"
+      },
+      SIGNING.alice.privateKey
+    );
+    await expect(
+      service.acceptMessage(toSelf, ALICE, SIGNING.alice.publicKey)
+    ).rejects.toMatchObject({ statusCode: 409 });
+    expect((await bookStamps(book.descriptor.bundleId)).every((stamp) => stamp.message_id === null)).toBe(true);
+    // The right people on the same stamps still work.
+    await send(book, "msg_right_alice", 0, "alice");
+    await send(book, "msg_right_bob", 1, "bob");
+  });
+
+  it("uses a stamp once, even when it is sent several times at the same moment", async () => {
+    for (let round = 0; round < ROUNDS; round += 1) {
+      const book = await readyBook(`same_stamp_${round}`);
+      const attempts = await Promise.allSettled(
+        Array.from({ length: 4 }, (_, attempt) =>
+          send(book, `msg_same_${round}_${attempt}`, 1, "bob")
+        )
+      );
+      expect(attempts.filter((item) => item.status === "fulfilled")).toHaveLength(1);
+      for (const item of attempts) {
+        if (item.status === "rejected") {
+          expect(item.reason).toMatchObject({ statusCode: 409 });
+        }
+      }
+      await expect(send(book, `msg_same_${round}_late`, 1, "bob")).rejects.toMatchObject({
+        statusCode: 409,
+        message: expect.stringContaining("already used")
+      });
+      const messages = await pool.query(
+        "SELECT stamp_index FROM stamp_messages WHERE bundle_id = $1",
+        [book.descriptor.bundleId]
+      );
+      expect(messages.rows).toEqual([{ stamp_index: 1 }]);
+    }
+  });
+
+  it("finishes the book when its last stamp is used, even when the last two go together", async () => {
+    for (let round = 0; round < ROUNDS; round += 1) {
+      const book = await readyBook(`last_stamp_${round}`);
+      await send(book, `msg_last_${round}_0`, 0, "alice");
+      expect((await bundleRow(book.descriptor.bundleId)).state).toBe("ready");
+      await Promise.all([
+        send(book, `msg_last_${round}_1`, 1, "bob"),
+        send(book, `msg_last_${round}_2`, 2, "alice")
+      ]);
+      const finished = await pool.query<{ state: string; finished: boolean }>(
+        "SELECT state, finished_at IS NOT NULL AS finished FROM stamp_bundles WHERE id = $1",
+        [book.descriptor.bundleId]
+      );
+      expect(finished.rows[0]).toEqual({ state: "consumed", finished: true });
+      expect((await service.listStampBooks(book.conversationId, "usr_alice")).books).toEqual([]);
+      await expect(send(book, `msg_last_${round}_again`, 0, "alice")).rejects.toMatchObject({
+        statusCode: 409
+      });
+    }
+  });
+
+  it("keeps a ready book usable after its setup window ends", async () => {
+    const book = await readyBook("old_book");
+    await pool.query(
+      "UPDATE stamp_bundles SET expires_at = NOW() - INTERVAL '40 days' WHERE id = $1",
+      [book.descriptor.bundleId]
+    );
+    await send(book, "msg_old_book_1", 1, "bob");
+    expect((await service.listStampBooks(book.conversationId, "usr_alice")).books).toHaveLength(1);
+    // A setup past its window is no longer offered; the ready book is.
+    await expect(service.getActiveBundle(book.conversationId, "usr_alice")).resolves.toBeNull();
+  });
+
+  it("treats a ready stamp from before stamp books as a book of one stamp", async () => {
+    const book = await readyBook("legacy_book");
+    const bundleId = book.descriptor.bundleId;
+    // What a bundle made ready by the previous relay looks like.
+    await pool.query("DELETE FROM stamp_book_stamps WHERE bundle_id = $1", [bundleId]);
+    await pool.query("UPDATE stamp_bundles SET stamp_count = 1 WHERE id = $1", [bundleId]);
+
+    const listed = await service.listStampBooks(book.conversationId, "usr_bob");
+    expect(listed.books.find((item) => item.descriptor.bundleId === bundleId)?.stamps).toEqual([
+      { stampIndex: 0, senderUserId: "usr_alice", recipientUserId: "usr_bob", used: false }
+    ]);
+    await expect(send(book, "msg_legacy_bob", 1, "bob")).rejects.toMatchObject({ statusCode: 409 });
+    await send(book, "msg_legacy_alice", 0, "alice");
+    expect((await bundleRow(bundleId)).state).toBe("consumed");
+    expect(await bookStamps(bundleId)).toEqual([
+      {
+        stamp_index: 0,
+        sender_user_id: "usr_alice",
+        recipient_user_id: "usr_bob",
+        message_id: "msg_legacy_alice"
+      }
+    ]);
+  });
+
+  it("lists only the caller's ready books", async () => {
+    const book = await readyBook("listing");
+    await expect(service.listStampBooks(book.conversationId, "usr_mallory")).resolves.toEqual({
+      books: []
+    });
+    const listed = await service.listStampBooks(book.conversationId, "usr_alice");
+    expect(listed.books.map((item) => item.descriptor.bundleId)).toEqual([book.descriptor.bundleId]);
+    expect(listed.books[0]!.descriptor).toMatchObject({ stampCount: 3, state: "ready" });
+  });
+
+  it("leaves a ready stamp book alone in the sweep, however old, until its last stamp is used", async () => {
+    const db = await freshSchema("books");
+    const stamps = new StampService(new PostgresStampRelayRepository(db));
+    const conversationId = await createConversation("books", db);
+    const make = async () => ({
+      conversationId,
+      ...(await stamps.createBundle({
+        conversationId,
+        shareCount: 2,
+        stampCount: 2,
+        initiatorUserId: "usr_alice",
+        recipientUserId: "usr_bob"
+      }))
+    });
+    const oldBook = await make();
+    const usedUp = await make();
+    for (const book of [oldBook, usedUp]) {
+      await db.query(
+        `UPDATE stamp_bundles
+         SET state = 'ready',
+             expires_at = NOW() - INTERVAL '40 days',
+             created_at = NOW() - INTERVAL '40 days'
+         WHERE id = $1`,
+        [book.descriptor.bundleId]
+      );
+    }
+    await send(oldBook, "msg_sweep_old_0", 0, "alice", stamps);
+    await send(usedUp, "msg_sweep_used_0", 0, "alice", stamps);
+    await send(usedUp, "msg_sweep_used_1", 1, "bob", stamps);
+    await db.query(
+      `UPDATE stamp_bundles
+       SET consumed_at = NOW() - INTERVAL '31 days',
+           finished_at = NOW() - INTERVAL '31 days'
+       WHERE id = $1`,
+      [usedUp.descriptor.bundleId]
+    );
+    await db.query("UPDATE stamp_messages SET accepted_at = NOW() - INTERVAL '8 days'");
+
+    const counts = await new MaintenanceService(db).purgeExpired();
+    expect(counts).toMatchObject({ expiredStamps: 0, stamps: 1, messages: 3 });
+    const books = await db.query<{ id: string; state: string }>(
+      "SELECT id, state FROM stamp_bundles"
+    );
+    expect(books.rows).toEqual([{ id: oldBook.descriptor.bundleId, state: "ready" }]);
+    expect((await bookStamps(oldBook.descriptor.bundleId, db)).map((stamp) => stamp.message_id)).toEqual([
+      "msg_sweep_old_0",
+      null
+    ]);
+    expect(await bookStamps(usedUp.descriptor.bundleId, db)).toEqual([]);
+
+    // Bob can still send with his stamp, which finishes the book.
+    await send(oldBook, "msg_sweep_old_1", 1, "bob", stamps);
+    const finished = await db.query("SELECT state FROM stamp_bundles WHERE id = $1", [
+      oldBook.descriptor.bundleId
+    ]);
+    expect(finished.rows[0]).toEqual({ state: "consumed" });
   });
 
   it("sweeps exactly the rows the retention rules name", async () => {

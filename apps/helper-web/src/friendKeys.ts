@@ -6,11 +6,13 @@
 import {
   base64ToBytes,
   bytesToBase64,
+  stampDirection,
   verifyStampCiphertextMessageSignature,
-  type SignedStampCiphertextMessage,
-  type StampBundleDescriptor
+  type SignedStampCiphertextMessage
 } from "@sibyl/protocol";
 import { z } from "zod";
+
+import { knownBook, type KnownStampBook, type KnownStampBooks } from "./stampBook.js";
 
 const ED25519_PUBLIC_KEY_BYTES = 32;
 
@@ -87,8 +89,8 @@ export function compareFriendKeys(
 export interface IncomingMessageExpectations {
   ownUserId: string;
   conversationId: string;
-  /** The stamp this phone helped make. Messages on any other stamp are refused. */
-  stampBundleId: string | undefined;
+  /** The stamp books this phone helped make. Messages on any other book are refused. */
+  books: Readonly<KnownStampBooks>;
   friend: FriendPin;
 }
 
@@ -108,8 +110,22 @@ export function checkIncomingMessage(
   if (message.senderUserId !== expected.friend.userId) {
     return refuse(`It does not come from ${expected.friend.username}.`);
   }
-  if (!expected.stampBundleId || message.bundleId !== expected.stampBundleId) {
+  const book = knownBook(expected.books, message.bundleId);
+  if (!book) {
     return refuse("It uses a stamp this phone did not help make.");
+  }
+  if (message.stampIndex >= book.stampCount) {
+    return refuse("It uses a stamp number that is not in the stamp book.");
+  }
+  const direction = stampDirection(book, message.stampIndex);
+  if (
+    direction.senderUserId !== expected.friend.userId ||
+    direction.recipientUserId !== expected.ownUserId
+  ) {
+    return refuse("It uses a stamp that only you send with.");
+  }
+  if (book.used.includes(message.stampIndex)) {
+    return refuse("It uses a stamp that is already crossed out.");
   }
   const device = expected.friend.devices.find(
     (item) => item.id === message.senderSigningKeyId
@@ -125,23 +141,30 @@ export function checkIncomingMessage(
 
 export interface OutgoingStampExpectations {
   ownUserId: string;
-  stampBundleId: string | undefined;
   friend: FriendPin;
 }
 
-/** The sender's check that the stamp really is between these two people. */
+/** The sender's check before this phone asks anyone to encode with a stamp. */
 export function checkOutgoingStamp(
-  descriptor: StampBundleDescriptor,
+  book: KnownStampBook | undefined,
+  stampIndex: number,
   expected: OutgoingStampExpectations
 ): MessageCheck {
-  if (!expected.stampBundleId || descriptor.bundleId !== expected.stampBundleId) {
-    return refuse("This is not the stamp this phone helped make.");
+  if (!book) {
+    return refuse("This is not a stamp this phone helped make.");
   }
-  if (descriptor.initiatorUserId !== expected.ownUserId) {
-    return refuse("This stamp was not made for you to send with.");
+  if (!Number.isInteger(stampIndex) || stampIndex < 0 || stampIndex >= book.stampCount) {
+    return refuse("This stamp number is not in the stamp book.");
   }
-  if (descriptor.recipientUserId !== expected.friend.userId) {
+  const direction = stampDirection(book, stampIndex);
+  if (direction.senderUserId !== expected.ownUserId) {
+    return refuse(`This stamp is for ${expected.friend.username} to send with, not you.`);
+  }
+  if (direction.recipientUserId !== expected.friend.userId) {
     return refuse(`This stamp was not made with ${expected.friend.username}.`);
+  }
+  if (book.used.includes(stampIndex)) {
+    return refuse("This stamp is already crossed out.");
   }
   return { ok: true };
 }

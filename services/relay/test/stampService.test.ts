@@ -4,6 +4,7 @@ import { ed25519 } from "@noble/curves/ed25519";
 import {
   CHECK_NONCE_BYTES,
   computeCheckCommitment,
+  stampDirection,
   HELPER_ENCAPSULATION_BYTES,
   HELPER_PUBLIC_KEY_BYTES,
   signStampCiphertextMessage,
@@ -28,6 +29,8 @@ import type {
   CreateStampHelperClaimRecord,
   RegisterStampHelperRecord,
   StampRelayRepository,
+  StampSendResult,
+  StoredStampBook,
   StoredStampHelperCheckCommitment,
   StoredStampHelperClaim
 } from "../src/services/stampRepository.js";
@@ -39,6 +42,11 @@ const ALICE_AUTH: AuthContext = {
   userId: "alice",
   username: "alice",
   deviceId: "alice_device"
+};
+const BOB_AUTH: AuthContext = {
+  userId: "bob",
+  username: "bob",
+  deviceId: "bob_device"
 };
 
 interface MemoryRegistration extends RegisterStampHelperRecord {
@@ -86,7 +94,7 @@ class MemoryStampRepository implements StampRelayRepository {
   readonly claims = new Map<string, MemoryClaim>();
   readonly pairs = new Map<string, MemoryPair>();
   readonly messages = new Map<string, SignedStampCiphertextMessage>();
-  /** Bundle id to the message that consumed it; kept after the message. */
+  /** "bundle:stamp" to the message that used it; kept after the message. */
   readonly consumedBy = new Map<string, SignedStampCiphertextMessage>();
 
   constructor(private readonly nowMs: number) {}
@@ -100,6 +108,7 @@ class MemoryStampRepository implements StampRelayRepository {
       initiatorUserId: input.initiatorUserId,
       recipientUserId: input.recipientUserId,
       shareCount: input.shareCount,
+      stampCount: input.stampCount,
       bundleSequence: 0,
       createdAtMs: this.nowMs,
       state: "proposed"
@@ -133,7 +142,7 @@ class MemoryStampRepository implements StampRelayRepository {
     return this.bundles.get(bundleId) ?? null;
   }
 
-  async getLatestBundleForConversationAndUser(
+  async getLatestSetupForConversationAndUser(
     conversationId: string,
     userId: string,
     nowMs: number
@@ -145,11 +154,29 @@ class MemoryStampRepository implements StampRelayRepository {
           item.conversationId === conversationId &&
           (item.initiatorUserId === userId || item.recipientUserId === userId) &&
           item.expiresAtMs > nowMs &&
-          ["proposed", "pairing", "ready"].includes(
-            this.bundles.get(item.bundleId)!.state
-          )
+          ["proposed", "pairing"].includes(this.bundles.get(item.bundleId)!.state)
       );
     return record ? this.bundles.get(record.bundleId) ?? null : null;
+  }
+
+  async listReadyStampBooks(
+    conversationId: string,
+    userId: string
+  ): Promise<StoredStampBook[]> {
+    return this.records
+      .filter(
+        (item) =>
+          item.conversationId === conversationId &&
+          (item.initiatorUserId === userId || item.recipientUserId === userId) &&
+          this.bundles.get(item.bundleId)!.state === "ready"
+      )
+      .map((item) => ({
+        descriptor: this.bundles.get(item.bundleId)!,
+        usedStampIndexes: Array.from(
+          { length: item.stampCount },
+          (_, index) => index
+        ).filter((index) => this.consumedBy.has(`${item.bundleId}:${index}`))
+      }));
   }
 
   async getHelperSlots(
@@ -398,23 +425,38 @@ class MemoryStampRepository implements StampRelayRepository {
     return this.status(access.registration, access.pair, access.side);
   }
 
-  async consumeBundleAndStoreMessage(
-    message: SignedStampCiphertextMessage,
-    nowMs: number
-  ): Promise<boolean> {
+  async consumeStampAndStoreMessage(
+    message: SignedStampCiphertextMessage
+  ): Promise<StampSendResult> {
     const bundle = this.bundles.get(message.bundleId);
+    const people = bundle ? [bundle.initiatorUserId, bundle.recipientUserId] : [];
     if (
       !bundle || bundle.state !== "ready" ||
-      bundle.initiatorUserId !== message.senderUserId ||
-      bundle.recipientUserId !== message.recipientUserId ||
-      nowMs >= this.expiresAt(bundle.bundleId)
+      message.senderUserId === message.recipientUserId ||
+      !people.includes(message.senderUserId) ||
+      !people.includes(message.recipientUserId)
     ) {
-      return false;
+      return { accepted: false, reason: "unavailable" };
     }
-    this.bundles.set(bundle.bundleId, { ...bundle, state: "consumed" });
+    if (message.stampIndex >= bundle.stampCount) {
+      return { accepted: false, reason: "not_in_book" };
+    }
+    if (stampDirection(bundle, message.stampIndex).senderUserId !== message.senderUserId) {
+      return { accepted: false, reason: "wrong_direction" };
+    }
+    const key = `${bundle.bundleId}:${message.stampIndex}`;
+    if (this.consumedBy.has(key)) {
+      return { accepted: false, reason: "used" };
+    }
+    this.consumedBy.set(key, message);
     this.messages.set(message.messageId, message);
-    this.consumedBy.set(bundle.bundleId, message);
-    return true;
+    const allUsed = Array.from({ length: bundle.stampCount }, (_, index) => index).every(
+      (index) => this.consumedBy.has(`${bundle.bundleId}:${index}`)
+    );
+    if (allUsed) {
+      this.bundles.set(bundle.bundleId, { ...bundle, state: "consumed" });
+    }
+    return { accepted: true };
   }
 
   async getPendingMessages(userId: string): Promise<SignedStampCiphertextMessage[]> {
@@ -429,7 +471,7 @@ class MemoryStampRepository implements StampRelayRepository {
       this.messages.delete(messageId);
       return true;
     }
-    // A repeat: the message is gone but its bundle still names it.
+    // A repeat: the message is gone but its stamp still names it.
     return [...this.consumedBy.values()].some(
       (consumed) => consumed.messageId === messageId && consumed.recipientUserId === userId
     );
@@ -486,6 +528,7 @@ class MemoryStampRepository implements StampRelayRepository {
         shareIndex: null,
         role: null,
         shareContext: null,
+        stampCount: null,
         ownHpkePublicKey: registration.wiped ? null : registration.hpkePublicKey,
         peerHpkePublicKey: null,
         hpkeEncapsulation: null,
@@ -526,6 +569,7 @@ class MemoryStampRepository implements StampRelayRepository {
         shareCount: bundle.shareCount,
         bundleSequence: bundle.bundleSequence
       },
+      stampCount: bundle.stampCount,
       ownHpkePublicKey: registration.wiped ? null : registration.hpkePublicKey,
       peerHpkePublicKey: peerRegistration && !peerRegistration.wiped
         ? peerRegistration.hpkePublicKey
@@ -696,17 +740,24 @@ async function prepareReadyBundle() {
   return { ...harness, created, pairs };
 }
 
-function signedMessage(bundleId: string, messageId: string, privateKey: Uint8Array) {
+function signedMessage(
+  bundleId: string,
+  messageId: string,
+  privateKey: Uint8Array,
+  stampIndex = 0
+) {
+  const fromAlice = stampIndex % 2 === 0;
   return signStampCiphertextMessage({
     version: STAMP_PROTOCOL_VERSION,
     messageId,
     conversationId: "conversation_alice_bob",
     bundleId,
-    senderUserId: "alice",
-    recipientUserId: "bob",
+    stampIndex,
+    senderUserId: fromAlice ? "alice" : "bob",
+    recipientUserId: fromAlice ? "bob" : "alice",
     ciphertext: "PLMXO",
     createdAtMs: NOW_MS,
-    senderSigningKeyId: ALICE_AUTH.deviceId
+    senderSigningKeyId: fromAlice ? ALICE_AUTH.deviceId : BOB_AUTH.deviceId
   }, privateKey);
 }
 
@@ -1131,12 +1182,14 @@ describe("real helper phones through the relay", () => {
       },
       userId
     );
-    await service.approveAttachmentClaim({
+    const approved = await service.approveAttachmentClaim({
       registrationToken: registration.registrationToken,
       linkCode
     });
+    // Like the borrowed-phone page: the count comes from the first status
+    // that names the stamp book, and is fixed from then on.
     return {
-      pairing: new HelperPairing(session),
+      pairing: new HelperPairing(session, approved.helper.stampCount!),
       registrationToken: registration.registrationToken,
       lastAction: null
     };
@@ -1182,7 +1235,7 @@ describe("real helper phones through the relay", () => {
     throw new Error("The phones never reached the check codes");
   }
 
-  it("brings both phones to the same check code and the same 26 numbers", async () => {
+  it("brings both phones to the same check code and the same lines of 26 numbers", async () => {
     const { service } = createHarness();
     const created = await createTwoPartBundle(service);
     const alice = await attachPhone(service, created.initiatorSlots[0]!, "alice", "111111");
@@ -1194,8 +1247,12 @@ describe("real helper phones through the relay", () => {
 
     const aliceResult = alice.pairing.checkTypedCode(bobCode!);
     const bobResult = bob.pairing.checkTypedCode(aliceCode!);
-    expect(aliceResult.result).toBe("match");
-    expect(bobResult).toEqual(aliceResult);
+    if (aliceResult.result !== "match" || bobResult.result !== "match") {
+      throw new Error("expected both phones to match");
+    }
+    expect(bobResult.stamps).toEqual(aliceResult.stamps);
+    expect(aliceResult.stamps).toHaveLength(3);
+    expect([aliceResult.role, bobResult.role]).toEqual(["initiator", "recipient"]);
 
     for (const phone of [alice, bob]) {
       await service.confirmHelper({ registrationToken: phone.registrationToken });
@@ -1267,7 +1324,7 @@ describe("real helper phones through the relay", () => {
 });
 
 describe("atomic ciphertext acceptance", () => {
-  it("allows exactly one concurrent message to consume a ready bundle", async () => {
+  it("allows exactly one concurrent message to use a stamp", async () => {
     const { service, created } = await prepareReadyBundle();
     const privateKey = Uint8Array.from({ length: 32 }, (_, index) => index);
     const signingPublicKey = Buffer.from(ed25519.getPublicKey(privateKey)).toString("base64");
@@ -1326,7 +1383,7 @@ describe("atomic ciphertext acceptance", () => {
       service.acknowledgeMessage("message_never_sent", "bob")
     ).rejects.toMatchObject({ statusCode: 404 });
 
-    // Single use lives on the bundle, not on the message row.
+    // Single use lives on the stamp, not on the message row.
     for (const messageId of [message.messageId, "message_ack_002"]) {
       await expect(
         service.acceptMessage(
@@ -1336,5 +1393,65 @@ describe("atomic ciphertext acceptance", () => {
         )
       ).rejects.toMatchObject({ statusCode: 409 });
     }
+  });
+});
+
+describe("stamp books", () => {
+  it("makes 3 stamps by default and 1 to 10 when asked", async () => {
+    const { service } = createHarness();
+    const base = {
+      conversationId: "conversation_alice_bob",
+      shareCount: 2,
+      initiatorUserId: "alice",
+      recipientUserId: "bob"
+    };
+    expect((await service.createBundle(base)).descriptor.stampCount).toBe(3);
+    expect((await service.createBundle({ ...base, stampCount: 1 })).descriptor.stampCount).toBe(1);
+    expect((await service.createBundle({ ...base, stampCount: 10 })).descriptor.stampCount).toBe(10);
+    for (const stampCount of [0, 11, 2.5]) {
+      await expect(service.createBundle({ ...base, stampCount })).rejects.toThrow();
+    }
+  });
+
+  it("tells every borrowed phone the stamp count once it is linked", async () => {
+    const { service, pairs } = await prepareReadyBundle();
+    const status = await service.getHelperStatus({
+      registrationToken: pairs[0]!.recipient.registrationToken
+    });
+    expect(status.stampCount).toBe(3);
+  });
+
+  it("lets each person send only with their own stamps, once each", async () => {
+    const { service, created } = await prepareReadyBundle();
+    const bundleId = created.descriptor.bundleId;
+    const aliceKey = new Uint8Array(32).fill(21);
+    const bobKey = new Uint8Array(32).fill(22);
+    const alicePublic = base64(ed25519.getPublicKey(aliceKey));
+    const bobPublic = base64(ed25519.getPublicKey(bobKey));
+
+    await service.acceptMessage(signedMessage(bundleId, "book_1", aliceKey, 0), ALICE_AUTH, alicePublic);
+    await service.acceptMessage(signedMessage(bundleId, "book_2", bobKey, 1), BOB_AUTH, bobPublic);
+
+    // Stamp 2 is Alice's: Bob signing it as his own is the wrong direction.
+    const { signature: _signature, ...unsigned } = signedMessage(bundleId, "book_3", bobKey, 1);
+    const bobOnAlices = signStampCiphertextMessage({ ...unsigned, stampIndex: 2 }, bobKey);
+    await expect(
+      service.acceptMessage(bobOnAlices, BOB_AUTH, bobPublic)
+    ).rejects.toMatchObject({ statusCode: 409, message: expect.stringContaining("other way") });
+    await expect(
+      service.acceptMessage(signedMessage(bundleId, "book_4", aliceKey, 0), ALICE_AUTH, alicePublic)
+    ).rejects.toMatchObject({ statusCode: 409, message: expect.stringContaining("already used") });
+
+    const listed = await service.listStampBooks("conversation_alice_bob", "bob");
+    expect(listed.books).toHaveLength(1);
+    expect(listed.books[0]!.stamps).toEqual([
+      { stampIndex: 0, senderUserId: "alice", recipientUserId: "bob", used: true },
+      { stampIndex: 1, senderUserId: "bob", recipientUserId: "alice", used: true },
+      { stampIndex: 2, senderUserId: "alice", recipientUserId: "bob", used: false }
+    ]);
+
+    await service.acceptMessage(signedMessage(bundleId, "book_5", aliceKey, 2), ALICE_AUTH, alicePublic);
+    expect((await service.getBundle(bundleId, "alice")).state).toBe("consumed");
+    expect((await service.listStampBooks("conversation_alice_bob", "alice")).books).toEqual([]);
   });
 });

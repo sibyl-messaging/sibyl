@@ -1,11 +1,16 @@
 import { randomBytes } from "@noble/hashes/utils.js";
 import {
+  STAMP_DEFAULT_STAMP_COUNT,
+  STAMP_MAX_STAMP_COUNT,
+  STAMP_MIN_STAMP_COUNT,
   STAMP_PROTOCOL_VERSION,
   encodeStampCiphertextMessageForSigning,
   formatPublicStampLabel,
+  formatStampName,
   generateX25519KeyPair,
   padStampCiphertext,
   signedStampCiphertextMessageSchema,
+  stampBookListSchema,
   stampBundleDescriptorSchema,
   stampBundleSetupSchema,
   stampHelperAttachmentClaimSchema,
@@ -38,6 +43,14 @@ import {
   type FriendPin
 } from "./friendKeys.js";
 import { PollStoppedError, repeat } from "./repeat.js";
+import {
+  knownBook,
+  knownStampBooksSchema,
+  pinStampBook,
+  summarizeStampBooks,
+  type KnownStampBooks,
+  type StampBookSummary
+} from "./stampBook.js";
 
 const POLL_MS = 1_500;
 const MAX_POLL_DELAY_MS = 30_000;
@@ -64,19 +77,29 @@ interface SavedCredentials extends BrowserCredentials {
 interface TestState {
   username: string;
   friendUsername: string;
+  /** Who started the conversation. Either person can make more stamps later. */
   role: TestRole;
   shareCount: number;
+  stampCount: number;
   conversationId?: string;
-  // The stamp being made, so a stopped stamp is reported instead of silently
-  // replaced by a new one.
+  // The stamp book being made, so a stopped setup is reported instead of
+  // silently replaced by a new one.
   currentBundleId?: string;
-  finishedMessage?: {
-    direction: "sent" | "received";
-    stampLabel: string;
-  };
+  /** Every stamp book this phone helped make, pinned at first sight. */
+  books: KnownStampBooks;
+  /** A stamp just used, so a reload still asks to cross it out. */
+  crossOut?: CrossOut;
 }
 
-type SetupStep =
+const crossOutSchema = z.object({
+  direction: z.enum(["sent", "received"]),
+  bundleId: z.string().min(1),
+  stampIndex: z.number().int().min(0).max(STAMP_MAX_STAMP_COUNT - 1)
+});
+
+type CrossOut = z.infer<typeof crossOutSchema>;
+
+type HomeStep =
   | { kind: "message"; message: SignedStampCiphertextMessage }
   | { kind: "setup"; setup: StampBundleSetup }
   | { kind: "stopped"; descriptor: StampBundleDescriptor }
@@ -134,6 +157,7 @@ const pendingStampMessagesSchema = z.object({
 const sentStampMessageSchema = z.object({
   messageId: z.string(),
   bundleId: z.string(),
+  stampIndex: z.number(),
   status: z.literal("accepted")
 });
 
@@ -160,7 +184,7 @@ class MainPhoneFlow {
   private scanner: QrScanner | null = null;
   private stopped = false;
   private flowId = 0;
-  private waitingKey: string | null = null;
+  private screenKey: string | null = null;
 
   constructor(
     private readonly app: HTMLDivElement,
@@ -177,8 +201,8 @@ class MainPhoneFlow {
   }
 
   async start(): Promise<void> {
-    const saved = readJson<TestState>(STATE_KEY);
-    if (saved?.username && saved.friendUsername && saved.role) {
+    const saved = readTestState();
+    if (saved) {
       this.state = saved;
       this.renderContinue(saved);
       return;
@@ -211,25 +235,14 @@ class MainPhoneFlow {
           <input id="your-name" name="your-name" autocomplete="username" autocapitalize="none" minlength="3" maxlength="24" placeholder="alice7" required />
           <label for="friend-name">Friend’s test name</label>
           <input id="friend-name" name="friend-name" autocapitalize="none" minlength="3" maxlength="24" placeholder="bob7" required />
-          ${role === "start" ? helperCountMarkup() : ""}
+          ${role === "start" ? countChoicesMarkup(2, STAMP_DEFAULT_STAMP_COUNT) : ""}
           <p class="form-error" id="identity-error" aria-live="polite"></p>
           <button class="primary-button" type="submit">${role === "start" ? "Start test" : "Find friend"}</button>
         </form>
         <button class="text-button" id="identity-back" type="button">Back</button>
       </section>
     `);
-    let shareCount = 2;
-    if (role === "start") {
-      const count = this.app.querySelector<HTMLElement>("#helper-count");
-      this.onClick("fewer-helpers", () => {
-        shareCount = Math.max(2, shareCount - 1);
-        if (count) count.textContent = String(shareCount);
-      });
-      this.onClick("more-helpers", () => {
-        shareCount = Math.min(10, shareCount + 1);
-        if (count) count.textContent = String(shareCount);
-      });
-    }
+    const counts = this.wireCountChoices(2, STAMP_DEFAULT_STAMP_COUNT);
     this.onClick("identity-back", () => this.renderRoleChoice());
     this.app.querySelector<HTMLFormElement>("#identity-form")?.addEventListener(
       "submit",
@@ -254,7 +267,9 @@ class MainPhoneFlow {
           username: own,
           friendUsername: friend,
           role,
-          shareCount
+          shareCount: counts.shareCount(),
+          stampCount: counts.stampCount(),
+          books: {}
         };
         saveJson(STATE_KEY, this.state);
         void this.connect();
@@ -501,7 +516,7 @@ class MainPhoneFlow {
       return undefined;
     });
     if (!(await this.checkFriendKeys())) return;
-    await this.loadOrCreateSetup();
+    await this.openHome();
   }
 
   /**
@@ -533,33 +548,29 @@ class MainPhoneFlow {
     return true;
   }
 
-  private async loadOrCreateSetup(): Promise<void> {
+  /**
+   * The main phone's home. It shows the stamp book, and keeps checking for a
+   * message from the friend and for a setup either person started.
+   */
+  private async openHome(): Promise<void> {
     const { state, token } = this.session();
     const conversationId = state.conversationId;
     if (!conversationId) throw new Error("This test has no conversation yet. Tap Try again.");
-    if (state.finishedMessage) {
-      this.renderMessageFinished(
-        state.finishedMessage.direction,
-        state.finishedMessage.stampLabel
-      );
+    if (state.crossOut) {
+      this.renderCrossOut(state.crossOut);
       return;
     }
-    const next = await this.poll(async (): Promise<SetupStep | undefined> => {
-      if (state.role === "join") {
-        const message = await this.findPendingMessage();
-        if (message) return { kind: "message", message };
-      }
-      const active = activeSetupSchema.parse(
-        await this.relay.getJson(
-          `/v2/stamp-bundles/active?conversationId=${encodeURIComponent(conversationId)}`,
-          token
-        )
-      );
-      if (active.setup) {
-        if (active.setup.descriptor.state === "ready" || nextOpenSlot(active.setup)) {
-          return { kind: "setup", setup: active.setup };
-        }
-        this.renderWaiting("Your stamps are copied.", "Waiting for your friend…");
+    const flowId = this.flowId;
+    // A tap that leaves this screen can land while a check is on its way.
+    // The answer must not draw over the new screen.
+    const onScreen = () => !this.stopped && flowId === this.flowId;
+    const next = await this.poll(async (): Promise<HomeStep | undefined> => {
+      const message = await this.findPendingMessage();
+      if (message) return { kind: "message", message };
+      const active = await this.fetchActiveSetup(conversationId);
+      if (active) {
+        if (nextOpenSlot(active)) return { kind: "setup", setup: active };
+        if (onScreen()) this.renderWaiting("Your stamps are copied.", "Waiting for your friend…");
         return undefined;
       }
       if (state.currentBundleId) {
@@ -567,12 +578,25 @@ class MainPhoneFlow {
         if (previous.state === "failed" || previous.state === "expired") {
           return { kind: "stopped", descriptor: previous };
         }
+        if (previous.state === "ready" || previous.state === "consumed") {
+          this.setupFinished(previous);
+        }
       }
-      if (state.role === "join") {
-        this.renderWaiting("Your friend is starting…", "Keep this page open.");
+      if (Object.keys(state.books).length === 0) {
+        if (state.role === "start") return { kind: "create" };
+        if (onScreen()) this.renderWaiting("Your friend is starting…", "Keep this page open.");
         return undefined;
       }
-      return { kind: "create" };
+      const listed = stampBookListSchema.parse(
+        await this.relay.getJson(
+          `/v2/stamp-books?conversationId=${encodeURIComponent(conversationId)}`,
+          token
+        )
+      );
+      if (onScreen()) {
+        this.renderBook(summarizeStampBooks(state.books, listed.books, this.requireUserId()));
+      }
+      return undefined;
     });
     switch (next.kind) {
       case "message":
@@ -584,54 +608,91 @@ class MainPhoneFlow {
       case "stopped":
         this.renderBundleStopped(next.descriptor);
         return;
-      case "create": {
-        const response = createdSetupSchema.parse(
-          await this.relay.postJson(
-            "/v2/stamp-bundles",
-            { conversationId, shareCount: state.shareCount },
-            token
-          )
-        );
-        await this.showSetup(
-          stampBundleSetupSchema.parse({ ...response, completedShareIndexes: [] })
-        );
-      }
+      case "create":
+        await this.makeStamps();
     }
+  }
+
+  private async fetchActiveSetup(conversationId: string): Promise<StampBundleSetup | null> {
+    const { token } = this.session();
+    return activeSetupSchema.parse(
+      await this.relay.getJson(
+        `/v2/stamp-bundles/active?conversationId=${encodeURIComponent(conversationId)}`,
+        token
+      )
+    ).setup;
+  }
+
+  /** Starts a new stamp book, unless one is already being made. */
+  private async makeStamps(): Promise<void> {
+    const { state, token } = this.session();
+    const conversationId = state.conversationId;
+    if (!conversationId) throw new Error("This test has no conversation yet. Tap Try again.");
+    const active = await this.fetchActiveSetup(conversationId);
+    if (active) {
+      await this.showSetup(active);
+      return;
+    }
+    const response = createdSetupSchema.parse(
+      await this.relay.postJson(
+        "/v2/stamp-bundles",
+        { conversationId, shareCount: state.shareCount, stampCount: state.stampCount },
+        token
+      )
+    );
+    await this.showSetup(
+      stampBundleSetupSchema.parse({ ...response, completedShareIndexes: [] })
+    );
   }
 
   private async showSetup(setup: StampBundleSetup): Promise<void> {
     const { state } = this.session();
-    if (state.currentBundleId !== setup.descriptor.bundleId) {
-      state.currentBundleId = setup.descriptor.bundleId;
-      saveJson(STATE_KEY, state);
-    }
-    if (setup.descriptor.state === "ready") {
-      if (state.role === "start") {
-        const check = checkOutgoingStamp(setup.descriptor, {
-          ownUserId: this.requireUserId(),
-          stampBundleId: state.currentBundleId,
-          friend: this.requireFriend()
-        });
-        if (!check.ok) {
-          this.renderStampStopped(
-            formatPublicStampLabel(setup.descriptor.bundleId),
-            "Stamp refused",
-            `${check.reason} Someone may be trying to trick you.`
-          );
-          return;
-        }
-        this.renderSendMessage(setup.descriptor);
-      } else {
-        await this.waitForMessage(setup.descriptor);
-      }
+    const bundleId = setup.descriptor.bundleId;
+    const pinned = pinStampBook(knownBook(state.books, bundleId), setup.descriptor, {
+      ownUserId: this.requireUserId(),
+      friend: this.requireFriend()
+    });
+    if (!pinned.ok) {
+      this.renderStampStopped(
+        formatPublicStampLabel(bundleId),
+        "Stamp book refused",
+        `${pinned.reason} Someone may be trying to trick you.`
+      );
       return;
     }
+    state.books[bundleId] = pinned.book;
+    state.currentBundleId = bundleId;
+    saveJson(STATE_KEY, state);
     const slot = nextOpenSlot(setup);
     if (!slot) {
-      await this.loadOrCreateSetup();
+      await this.openHome();
       return;
     }
     this.renderScanner(setup, slot.shareIndex);
+  }
+
+  /** The setup this phone helped with is over, and its book is ready. */
+  private setupFinished(descriptor: StampBundleDescriptor): void {
+    const state = this.state;
+    if (!state) return;
+    if (!knownBook(state.books, descriptor.bundleId)) {
+      // A test saved by an older version, which pinned no books.
+      const pinned = pinStampBook(undefined, descriptor, {
+        ownUserId: this.requireUserId(),
+        friend: this.requireFriend()
+      });
+      if (pinned.ok) state.books[descriptor.bundleId] = pinned.book;
+    }
+    delete state.currentBundleId;
+    saveJson(STATE_KEY, state);
+  }
+
+  private markStampUsed(bundleId: string, stampIndex: number): void {
+    const state = this.state;
+    const book = state ? knownBook(state.books, bundleId) : undefined;
+    if (!state || !book) return;
+    if (!book.used.includes(stampIndex)) book.used.push(stampIndex);
+    saveJson(STATE_KEY, state);
   }
 
   private async fetchBundle(bundleId: string): Promise<StampBundleDescriptor> {
@@ -655,35 +716,13 @@ class MainPhoneFlow {
     ) ?? null;
   }
 
-  private async waitForMessage(descriptor: StampBundleDescriptor): Promise<void> {
-    const { state } = this.session();
-    this.renderWaiting(
-      `Waiting for ${escapeHtml(state.friendUsername)} to send…`,
-      `Keep this open. Have ${formatPublicStampLabel(descriptor.bundleId)} on paper.`
-    );
-    const next = await this.poll(async (): Promise<SetupStep | undefined> => {
-      const message = await this.findPendingMessage();
-      if (message) return { kind: "message", message };
-      const current = await this.fetchBundle(descriptor.bundleId);
-      if (current.state === "failed" || current.state === "expired") {
-        return { kind: "stopped", descriptor: current };
-      }
-      return undefined;
-    });
-    if (next.kind === "message") {
-      this.showIncomingMessage(next.message);
-    } else if (next.kind === "stopped") {
-      this.renderBundleStopped(next.descriptor);
-    }
-  }
-
   /** Shows the letters only if every check passes. */
   private showIncomingMessage(message: SignedStampCiphertextMessage): void {
     const { state } = this.session();
     const check = checkIncomingMessage(message, {
       ownUserId: this.requireUserId(),
       conversationId: state.conversationId ?? "",
-      stampBundleId: state.currentBundleId,
+      books: state.books,
       friend: this.requireFriend()
     });
     if (check.ok) {
@@ -703,13 +742,101 @@ class MainPhoneFlow {
     return this.friend;
   }
 
-  private renderSendMessage(descriptor: StampBundleDescriptor): void {
-    const stampLabel = formatPublicStampLabel(descriptor.bundleId);
+  /** Stops any wait still running behind the screen about to be shown. */
+  private stopWaiting(): void {
+    this.flowId += 1;
+    this.hideBanner();
+  }
+
+  private backToBook(): void {
+    void this.run(() => this.openHome());
+  }
+
+  private renderBook(summary: StampBookSummary): void {
+    const key = `book\n${JSON.stringify(summary)}`;
+    if (this.screenKey === key) return;
+    const friendName = escapeHtml(this.state?.friendUsername ?? "Your friend");
+    const canSend = summary.mine.length > 0;
+    this.show(`
+      <section class="step book-step" aria-labelledby="book-title">
+        <p class="eyebrow">Stamp book</p>
+        <h1 id="book-title">You can send ${countOf(summary.mine.length, "message")}.</h1>
+        <p class="detail">${friendName} can send you ${countOf(summary.friendCount, "message")}.${summary.friendCount > 0 ? " Keep this page open." : ""}</p>
+        ${canSend
+          ? `<ul class="book-stamps" aria-label="Stamps you send with">${summary.mine
+              .map((stamp) => `<li>${stamp.name}</li>`)
+              .join("")}</ul>`
+          : `<p class="detail">Make more stamps with ${friendName} to send again.</p>`}
+        <button class="primary-button" id="${canSend ? "send-next" : "make-more"}" type="button">${canSend ? "Send a message" : "Make more stamps"}</button>
+        ${canSend ? `<button class="secondary-button" id="make-more" type="button">Make more stamps</button>` : ""}
+        <button class="text-button" id="finish-test" type="button">Finish test</button>
+      </section>
+    `, key);
+    const next = summary.mine[0];
+    if (next) {
+      this.onClick("send-next", () => {
+        this.stopWaiting();
+        this.renderSendMessage(next.bundleId, next.stampIndex);
+      });
+    }
+    this.onClick("make-more", () => {
+      this.stopWaiting();
+      this.renderMoreStamps();
+    });
+    this.onClick("finish-test", () => {
+      this.stopWaiting();
+      localStorage.removeItem(STATE_KEY);
+      window.location.assign("./");
+    });
+  }
+
+  private renderMoreStamps(): void {
+    const { state } = this.session();
+    const friendName = escapeHtml(state.friendUsername);
+    this.show(`
+      <section class="step form-step" aria-labelledby="more-title">
+        <p class="eyebrow">Stamp book</p>
+        <h1 id="more-title">Make more stamps.</h1>
+        <p class="detail">Do this together. ${friendName} links borrowed phones too.</p>
+        <form id="more-form" class="simple-form">
+          ${countChoicesMarkup(state.shareCount, state.stampCount)}
+          <button class="primary-button" type="submit">Make stamps</button>
+        </form>
+        <button class="text-button" id="more-back" type="button">Back to stamp book</button>
+      </section>
+    `);
+    const counts = this.wireCountChoices(state.shareCount, state.stampCount);
+    this.app.querySelector<HTMLFormElement>("#more-form")?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      state.shareCount = counts.shareCount();
+      state.stampCount = counts.stampCount();
+      saveJson(STATE_KEY, state);
+      void this.run(() => this.makeStamps());
+    });
+    this.onClick("more-back", () => this.backToBook());
+  }
+
+  private renderSendMessage(bundleId: string, stampIndex: number): void {
+    const { state } = this.session();
+    const stampName = formatStampName(bundleId, stampIndex);
+    const check = checkOutgoingStamp(knownBook(state.books, bundleId), stampIndex, {
+      ownUserId: this.requireUserId(),
+      friend: this.requireFriend()
+    });
+    if (!check.ok) {
+      this.renderStampStopped(
+        stampName,
+        "Stamp refused",
+        `${check.reason} Someone may be trying to trick you.`
+      );
+      return;
+    }
     this.show(`
       <section class="step message-step" aria-labelledby="send-title">
-        <p class="eyebrow">${stampLabel} · Ready</p>
-        <h1 id="send-title">Enter the encoded letters.</h1>
-        <p class="detail">First put this phone out of sight. Write the real message on paper, end it with XX, and encode it.</p>
+        <p class="eyebrow">${stampName} · Send</p>
+        <h1 id="send-title">Encode with ${stampName}, every part.</h1>
+        <p class="detail">On your paper, ${stampName} needs a line from every part you made, each ending in “Send”. If a part is missing or says “Read”, stop.</p>
+        <p class="detail">Put this phone out of sight. Write the real message on paper, end it with XX, and encode it.</p>
         <form id="cipher-form" class="cipher-form">
           <label for="ciphertext">Encoded letters only</label>
           <textarea
@@ -731,6 +858,8 @@ class MainPhoneFlow {
         </form>
         <p class="detail">Sibyl fills any unused letters with random ones, so every message looks 26 letters long.</p>
         <p class="privacy-note"><strong>Never type the original message here.</strong></p>
+        <button class="text-button" id="says-read" type="button">A part is missing or says “Read”</button>
+        <button class="text-button" id="send-back" type="button">Back to stamp book</button>
       </section>
     `);
     const form = this.app.querySelector<HTMLFormElement>("#cipher-form");
@@ -745,12 +874,32 @@ class MainPhoneFlow {
     });
     form?.addEventListener("submit", (event) => {
       event.preventDefault();
-      if (input) void this.sendMessage(descriptor, input.value);
+      if (input) void this.sendMessage(bundleId, stampIndex, input.value);
     });
+    this.onClick("says-read", () => this.stopBook(bundleId));
+    this.onClick("send-back", () => this.backToBook());
+  }
+
+  /**
+   * Paper and this phone disagree about a stamp: a part says Read, or a part
+   * has no line for it. The borrowed phones and the relay told different
+   * stories, so no stamp of that book is safe to use.
+   */
+  private stopBook(bundleId: string): void {
+    const book = this.state ? knownBook(this.state.books, bundleId) : undefined;
+    for (let stampIndex = 0; stampIndex < (book?.stampCount ?? 0); stampIndex += 1) {
+      this.markStampUsed(bundleId, stampIndex);
+    }
+    this.renderStampStopped(
+      formatPublicStampLabel(bundleId),
+      "Stamp book stopped",
+      "Your paper and this phone disagree about this stamp. Someone may have interfered."
+    );
   }
 
   private async sendMessage(
-    descriptor: StampBundleDescriptor,
+    bundleId: string,
+    stampIndex: number,
     rawCiphertext: string
   ): Promise<void> {
     const typed = normalizeCiphertext(rawCiphertext);
@@ -777,7 +926,8 @@ class MainPhoneFlow {
         version: STAMP_PROTOCOL_VERSION,
         messageId: `webmsg_${crypto.randomUUID().replace(/-/g, "")}`,
         conversationId: state.conversationId,
-        bundleId: descriptor.bundleId,
+        bundleId,
+        stampIndex,
         senderUserId: this.requireUserId(),
         recipientUserId: this.requireFriend().userId,
         ciphertext: padStampCiphertext(typed),
@@ -797,7 +947,8 @@ class MainPhoneFlow {
       sentStampMessageSchema.parse(
         await this.relay.postJson("/v2/stamp-messages", message, token)
       );
-      this.finishMessage("sent", formatPublicStampLabel(descriptor.bundleId));
+      this.markStampUsed(bundleId, stampIndex);
+      this.askToCrossOut({ direction: "sent", bundleId, stampIndex });
     } catch (sendError) {
       if (button) {
         button.disabled = false;
@@ -808,14 +959,14 @@ class MainPhoneFlow {
   }
 
   private renderReceivedMessage(message: SignedStampCiphertextMessage): void {
-    const stampLabel = formatPublicStampLabel(message.bundleId);
+    const stampName = formatStampName(message.bundleId, message.stampIndex);
     this.show(`
       <section class="step message-step" aria-labelledby="receive-title">
-        <p class="eyebrow">${stampLabel} · New message</p>
-        <h1 id="receive-title">Copy these encoded letters.</h1>
+        <p class="eyebrow">${stampName} · New message</p>
+        <h1 id="receive-title">Decode with ${stampName}.</h1>
         <div class="encoded-strip" aria-label="Encoded message">${formatCiphertext(message.ciphertext)}</div>
-        <p class="detail">Then put this phone out of sight and decode them on paper with ${stampLabel}. The message ends at XX. Any letters after that are random filler.</p>
-        <button class="primary-button" id="decoded-message" type="button">I decoded it and crossed it out</button>
+        <p class="detail">Copy these encoded letters. Then put this phone out of sight and decode them on paper with every part of ${stampName}. The message ends at XX. Any letters after that are random filler.</p>
+        <button class="primary-button" id="decoded-message" type="button">I decoded it</button>
         <p class="privacy-note"><strong>Never type the decoded message here.</strong></p>
       </section>
     `);
@@ -855,15 +1006,19 @@ class MainPhoneFlow {
         { messageId: message.messageId },
         token
       );
-      if (state.currentBundleId && message.bundleId === state.currentBundleId) {
+      // Stop only the stamp the message named, and only in a book this phone
+      // helped make. The book's other stamps still work.
+      const book = knownBook(state.books, message.bundleId);
+      if (book && message.stampIndex < book.stampCount) {
+        this.markStampUsed(message.bundleId, message.stampIndex);
         this.renderStampStopped(
-          formatPublicStampLabel(message.bundleId),
+          formatStampName(message.bundleId, message.stampIndex),
           "Stamp stopped",
           "A message on this stamp did not pass the checks."
         );
         return;
       }
-      void this.run(() => this.loadOrCreateSetup());
+      this.backToBook();
     } catch (error) {
       this.renderError(readError(error), () => this.renderMessageRefused(message, reason));
     }
@@ -884,38 +1039,41 @@ class MainPhoneFlow {
         { messageId: message.messageId },
         token
       );
-      this.finishMessage("received", formatPublicStampLabel(message.bundleId));
+      this.markStampUsed(message.bundleId, message.stampIndex);
+      this.askToCrossOut({
+        direction: "received",
+        bundleId: message.bundleId,
+        stampIndex: message.stampIndex
+      });
     } catch (error) {
       this.renderError(readError(error), () => this.renderReceivedMessage(message));
     }
   }
 
-  private finishMessage(
-    direction: "sent" | "received",
-    stampLabel: string
-  ): void {
+  private askToCrossOut(crossOut: CrossOut): void {
     if (!this.state) return;
-    this.state.finishedMessage = { direction, stampLabel };
+    this.state.crossOut = crossOut;
     saveJson(STATE_KEY, this.state);
-    this.renderMessageFinished(direction, stampLabel);
+    this.renderCrossOut(crossOut);
   }
 
-  private renderMessageFinished(
-    direction: "sent" | "received",
-    stampLabel: string
-  ): void {
+  private renderCrossOut(crossOut: CrossOut): void {
+    const stampName = formatStampName(crossOut.bundleId, crossOut.stampIndex);
     this.show(`
       <section class="step status-step" aria-labelledby="done-title">
         <div class="done-mark" aria-hidden="true">✓</div>
-        <p class="eyebrow">${direction === "sent" ? "Message sent" : "Message decoded"}</p>
-        <h1 id="done-title">Cross out ${stampLabel}.</h1>
-        <p class="detail">That paper stamp is used. Never use its numbers again.</p>
-        <button class="secondary-button" id="finish-test" type="button">Finish test</button>
+        <p class="eyebrow">${crossOut.direction === "sent" ? "Message sent" : "Message decoded"}</p>
+        <h1 id="done-title">Cross out ${stampName}.</h1>
+        <p class="detail">Cross out that stamp number only, on every part. Never use its numbers again.</p>
+        <button class="primary-button" id="crossed-out" type="button">I crossed it out</button>
       </section>
     `);
-    this.onClick("finish-test", () => {
-      localStorage.removeItem(STATE_KEY);
-      window.location.assign("./");
+    this.onClick("crossed-out", () => {
+      if (this.state) {
+        delete this.state.crossOut;
+        saveJson(STATE_KEY, this.state);
+      }
+      this.backToBook();
     });
   }
 
@@ -925,7 +1083,7 @@ class MainPhoneFlow {
     this.show(`
       <section class="scan-step" aria-labelledby="scan-title">
         ${progressMarkup(shareIndex, setup.helperSlots.length)}
-        <p class="eyebrow">Matching stamp ${shareIndex + 1}</p>
+        <p class="eyebrow">Part ${shareIndex + 1}</p>
         <h1 id="scan-title">Link your Phone ${shareIndex + 1}.</h1>
         <div class="camera-frame"><video id="camera" playsinline muted></video></div>
         <p class="detail" id="camera-note">${friendName} must link Phone ${shareIndex + 1} too.</p>
@@ -982,7 +1140,7 @@ class MainPhoneFlow {
       this.destroyScanner();
       this.renderError(
         `That QR could not be linked. ${readError(error)}`,
-        () => void this.run(() => this.loadOrCreateSetup())
+        () => this.backToBook()
       );
       return;
     }
@@ -1026,11 +1184,11 @@ class MainPhoneFlow {
     if (outcome.state === "expired") {
       this.renderError(
         "That helper link expired.",
-        () => void this.run(() => this.loadOrCreateSetup())
+        () => this.backToBook()
       );
       return;
     }
-    await this.loadOrCreateSetup();
+    await this.openHome();
   }
 
   private renderClaim(
@@ -1056,29 +1214,49 @@ class MainPhoneFlow {
     const failed = descriptor.state === "failed";
     this.renderStampStopped(
       formatPublicStampLabel(descriptor.bundleId),
-      failed ? "Stamp stopped" : "Time ran out",
+      failed ? "Stamp book stopped" : "Time ran out",
       failed
         ? "A check code did not match, or a borrowed phone stopped the setup. Someone may have interfered."
-        : "This stamp was not finished in time."
+        : "These stamps were not finished in time.",
+      descriptor.bundleId
     );
   }
 
-  private renderStampStopped(stampLabel: string, eyebrow: string, reason: string): void {
+  /**
+   * `unfinishedBundleId` names a setup that stopped before its book was
+   * ready. This phone forgets it, so a new setup can take its place.
+   */
+  private renderStampStopped(
+    stampLabel: string,
+    eyebrow: string,
+    reason: string,
+    unfinishedBundleId?: string
+  ): void {
+    const state = this.state;
+    const booksLeft = state
+      ? Object.keys(state.books).some((bundleId) => bundleId !== unfinishedBundleId)
+      : false;
+    const action = booksLeft
+      ? "Back to stamp book"
+      : state?.role === "start"
+        ? "Make new stamps"
+        : "Wait for new stamps";
     this.show(`
       <section class="step status-step" aria-labelledby="stopped-title">
         <p class="eyebrow error-eyebrow">${escapeHtml(eyebrow)}</p>
         <h1 id="stopped-title">Don’t use ${stampLabel}.</h1>
         <p class="detail">${escapeHtml(reason)}</p>
         <p class="detail">Cross out every part of ${stampLabel} you wrote. Ask your friend to do the same.</p>
-        <button class="primary-button" id="new-stamp" type="button">${this.state?.role === "start" ? "Make a new stamp" : "Wait for a new stamp"}</button>
+        <button class="primary-button" id="stopped-continue" type="button">${action}</button>
       </section>
     `);
-    this.onClick("new-stamp", () => {
-      if (this.state) {
-        delete this.state.currentBundleId;
-        saveJson(STATE_KEY, this.state);
+    this.onClick("stopped-continue", () => {
+      if (state && unfinishedBundleId) {
+        delete state.books[unfinishedBundleId];
+        if (state.currentBundleId === unfinishedBundleId) delete state.currentBundleId;
+        saveJson(STATE_KEY, state);
       }
-      void this.run(() => this.loadOrCreateSetup());
+      this.backToBook();
     });
   }
 
@@ -1103,8 +1281,8 @@ class MainPhoneFlow {
   private renderWaiting(title: string, detail: string): void {
     // Waits check the relay every few seconds. Redrawing the same screen each
     // time would reset what a screen reader is reading.
-    const key = `${title}\n${detail}`;
-    if (this.waitingKey === key) return;
+    const key = `wait\n${title}\n${detail}`;
+    if (this.screenKey === key) return;
     this.show(`
       <section class="step status-step" aria-labelledby="wait-title">
         <div class="pulse-mark" aria-hidden="true"><span></span></div>
@@ -1112,8 +1290,7 @@ class MainPhoneFlow {
         <h1 id="wait-title">${title}</h1>
         <p class="detail">${detail}</p>
       </section>
-    `);
-    this.waitingKey = key;
+    `, key);
   }
 
   private renderError(message: string, retry: () => void): void {
@@ -1134,9 +1311,49 @@ class MainPhoneFlow {
     });
   }
 
-  private show(content: string): void {
-    this.waitingKey = null;
+  /**
+   * Draws a screen. A `key` lets screens that are redrawn on every check skip
+   * drawing the same thing again, which would reset what a screen reader is
+   * reading.
+   */
+  private show(content: string, key: string | null = null): void {
+    this.screenKey = key;
     this.app.innerHTML = shell(content);
+  }
+
+  /** The parts and stamps counters drawn by countChoicesMarkup. */
+  private wireCountChoices(
+    shareCount: number,
+    stampCount: number
+  ): { shareCount: () => number; stampCount: () => number } {
+    return {
+      shareCount: this.wireCounter("helpers", "helper-count", 2, 10, shareCount),
+      stampCount: this.wireCounter(
+        "stamps",
+        "stamp-count",
+        STAMP_MIN_STAMP_COUNT,
+        STAMP_MAX_STAMP_COUNT,
+        stampCount
+      )
+    };
+  }
+
+  private wireCounter(
+    name: string,
+    countId: string,
+    min: number,
+    max: number,
+    initial: number
+  ): () => number {
+    let value = initial;
+    const shown = this.app.querySelector<HTMLElement>(`#${countId}`);
+    const change = (step: number) => {
+      value = Math.min(max, Math.max(min, value + step));
+      if (shown) shown.textContent = String(value);
+    };
+    this.onClick(`fewer-${name}`, () => change(-1));
+    this.onClick(`more-${name}`, () => change(1));
+    return () => value;
   }
 
   private showBanner(): void {
@@ -1275,15 +1492,46 @@ function readFriendPins(username: string): Record<string, FriendPin> {
   }
 }
 
-function helperCountMarkup(): string {
+function countChoicesMarkup(shareCount: number, stampCount: number): string {
   return `
     <fieldset class="helper-choice">
       <legend>Helper phones per person</legend>
       <button type="button" id="fewer-helpers" aria-label="Use one fewer helper">−</button>
-      <strong id="helper-count">2</strong>
+      <strong id="helper-count">${shareCount}</strong>
       <button type="button" id="more-helpers" aria-label="Use one more helper">+</button>
     </fieldset>
+    <fieldset class="helper-choice">
+      <legend>Stamps to make</legend>
+      <button type="button" id="fewer-stamps" aria-label="Make one fewer stamp">−</button>
+      <strong id="stamp-count">${stampCount}</strong>
+      <button type="button" id="more-stamps" aria-label="Make one more stamp">+</button>
+    </fieldset>
   `;
+}
+
+/** "1 message", "3 messages" */
+function countOf(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+/** The saved test, if any. A test saved by an older version gets the new fields. */
+function readTestState(): TestState | null {
+  const saved = readJson<Partial<TestState>>(STATE_KEY);
+  if (!saved?.username || !saved.friendUsername || !saved.role) return null;
+  const books = knownStampBooksSchema.safeParse(saved.books ?? {});
+  const crossOut = crossOutSchema.safeParse(saved.crossOut);
+  const state: TestState = {
+    username: saved.username,
+    friendUsername: saved.friendUsername,
+    role: saved.role,
+    shareCount: saved.shareCount ?? 2,
+    stampCount: saved.stampCount ?? STAMP_DEFAULT_STAMP_COUNT,
+    books: books.success ? books.data : {}
+  };
+  if (saved.conversationId) state.conversationId = saved.conversationId;
+  if (saved.currentBundleId) state.currentBundleId = saved.currentBundleId;
+  if (crossOut.success) state.crossOut = crossOut.data;
+  return state;
 }
 
 function progressMarkup(shareIndex: number, total: number): string {

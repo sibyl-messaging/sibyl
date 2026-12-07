@@ -10,7 +10,10 @@ export const RETENTION = {
   unacknowledgedMessage: "7 days",
   /** A helper registration or link request after it expired. */
   expiredHelper: "1 hour",
-  /** A consumed, failed or expired stamp and everything under it. */
+  /**
+   * A finished stamp book and everything under it: every stamp used
+   * ("consumed"), or stopped or out of time during setup.
+   */
   finishedStamp: "30 days",
   /** Legacy envelope delivery records. */
   deliveryAudit: "7 days",
@@ -104,7 +107,8 @@ export class MaintenanceService {
   }
 
   async purgeExpired(): Promise<PurgeCounts> {
-    // Nothing else moves a stamp to "expired". Ready stamps are left alone.
+    // Nothing else moves a stamp to "expired". Only setups expire: a ready
+    // stamp book lasts until every stamp in it is used, however old it is.
     const expiredStamps = await this.count(
       `UPDATE stamp_bundles
        SET state = 'expired', finished_at = NOW()
@@ -182,7 +186,9 @@ export class MaintenanceService {
 
     const stamps = await this.inTransaction(async (query) => {
       // Messages point at their bundle without ON DELETE CASCADE. Parts,
-      // sides and link requests cascade from the bundle.
+      // sides, link requests and book stamps cascade from the bundle. A
+      // ready book is never finished: it becomes "consumed" only when its
+      // last stamp is used.
       const finished = `
         SELECT id
         FROM stamp_bundles

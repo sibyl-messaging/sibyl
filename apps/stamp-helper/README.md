@@ -1,6 +1,6 @@
 # Sibyl borrowed-phone page
 
-The page a borrowed phone opens to make one part of a paper stamp. It runs on its own address, [sibyl-helper.vercel.app](https://sibyl-helper.vercel.app), apart from the main-phone app.
+The page a borrowed phone opens to make one part of every stamp in a stamp book. It runs on its own address, [sibyl-helper.vercel.app](https://sibyl-helper.vercel.app), apart from the main-phone app.
 
 > **Experimental and unaudited:** do not use this prototype for real secrets or personal safety.
 
@@ -9,7 +9,7 @@ The page a borrowed phone opens to make one part of a paper stamp. It runs on it
 1. Makes an X-Wing key (X25519 plus ML-KEM-768) and a committed check nonce in memory, registers the public parts with the relay, and shows a QR for the main phone to scan.
 2. Takes the six-digit link code from the main phone.
 3. Exchanges keys with the matching borrowed phone on the other side, then shows a six-digit check code. The two people compare codes by voice from a phone that is not either main phone.
-4. Only after the codes match and the person says the main phone is away, shows the 26 stamp numbers, then erases them once they are copied.
+4. Only after the codes match and the person says the main phone is away, shows one line of 26 numbers per stamp of the stamp book, then erases them once they are copied. Each line starts with what to write on paper, such as "STAMP K7M2QX #1 · Part 1 · Send", and says "You send with this" or "You read with this". That word comes only from the side this phone latched, which the check code covers.
 
 ## Keeps nothing
 

@@ -39,7 +39,7 @@ const claimParamsSchema = z
   })
   .strict();
 
-const activeBundleQuerySchema = z
+const conversationQuerySchema = z
   .object({
     conversationId: z.string().min(1)
   })
@@ -83,7 +83,7 @@ export async function registerStampRoutes(
     if (!auth) {
       return reply;
     }
-    const query = activeBundleQuerySchema.parse(request.query);
+    const query = conversationQuerySchema.parse(request.query);
     await services.conversationService.assertConversationActiveMember(
       query.conversationId,
       auth.userId
@@ -94,6 +94,19 @@ export async function registerStampRoutes(
         auth.userId
       )
     };
+  });
+
+  app.get("/v2/stamp-books", async (request, reply) => {
+    const auth = await requireAuth(request, reply, services);
+    if (!auth) {
+      return reply;
+    }
+    const query = conversationQuerySchema.parse(request.query);
+    await services.conversationService.assertConversationActiveMember(
+      query.conversationId,
+      auth.userId
+    );
+    return services.stampService.listStampBooks(query.conversationId, auth.userId);
   });
 
   app.get("/v2/stamp-bundles/:bundleId", async (request, reply) => {
@@ -241,6 +254,7 @@ export async function registerStampRoutes(
     return reply.status(202).send({
       messageId: accepted.messageId,
       bundleId: accepted.bundleId,
+      stampIndex: accepted.stampIndex,
       status: "accepted"
     });
   });
