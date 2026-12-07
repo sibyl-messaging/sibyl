@@ -103,3 +103,5 @@ npm run --workspace @sibyl/relay dev
 ## Deployment note
 
 `vercel.relay.json` deploys the HTTP API for prototype testing. Full WebSocket behavior requires a long-running host. Do not treat a successful deployment as a security audit.
+
+The Vercel project builds from the repository root `vercel.json` (`vercel.relay.json` is a copy kept identical). Only `main` deploys: `git.deploymentEnabled` turns off builds for every other branch, and `loadEnv` refuses to start when `VERCEL_ENV` is `preview`, because the Neon integration gives previews the production database settings.
