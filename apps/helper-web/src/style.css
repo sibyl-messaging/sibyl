@@ -481,8 +481,32 @@ h1 {
   text-align: left;
 }
 
-.message-step {
+.message-step,
+.book-step {
   width: 100%;
+}
+
+.book-stamps {
+  width: 100%;
+  margin: 24px 0 0;
+  padding: 0;
+  list-style: none;
+  border: 2px solid #17201b;
+  background: #fffdf7;
+  text-align: left;
+}
+
+.book-stamps li {
+  min-height: 44px;
+  padding: 10px 14px;
+  color: #17201b;
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+.book-stamps li + li {
+  border-top: 1px solid #d6d4ce;
 }
 
 .cipher-form {

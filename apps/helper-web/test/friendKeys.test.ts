@@ -3,8 +3,7 @@ import {
   STAMP_PROTOCOL_VERSION,
   bytesToBase64,
   signStampCiphertextMessage,
-  type SignedStampCiphertextMessage,
-  type StampBundleDescriptor
+  type SignedStampCiphertextMessage
 } from "@sibyl/protocol";
 import { describe, expect, it } from "vitest";
 
@@ -15,6 +14,7 @@ import {
   type FriendPin,
   type UserLookup
 } from "../src/friendKeys.js";
+import type { KnownStampBook } from "../src/stampBook.js";
 
 const bobSeed = new Uint8Array(32).fill(7);
 const bobKey = bytesToBase64(ed25519.getPublicKey(bobSeed));
@@ -44,6 +44,8 @@ function message(
     messageId: "webmsg_1",
     conversationId: "con_1",
     bundleId: "stb_1",
+    // Bob joined the book Alice started, so he sends with the odd indexes.
+    stampIndex: 1,
     senderUserId: "usr_bob",
     recipientUserId: "usr_alice",
     ciphertext: "QWERTYUIOPASDFGHJKLZXCVBNM",
@@ -55,10 +57,19 @@ function message(
   return signStampCiphertextMessage(rest, seed);
 }
 
+// Alice started this book of 3: she sends with #1 and #3, Bob with #2.
+const book: KnownStampBook = {
+  bundleId: "stb_1",
+  initiatorUserId: "usr_alice",
+  recipientUserId: "usr_bob",
+  stampCount: 3,
+  used: []
+};
+
 const expected = {
   ownUserId: "usr_alice",
   conversationId: "con_1",
-  stampBundleId: "stb_1",
+  books: { stb_1: book },
   friend: bobPin
 };
 
@@ -91,8 +102,57 @@ describe("friend key pinning", () => {
 });
 
 describe("incoming message checks", () => {
-  it("accepts a message signed by the pinned phone, for this stamp", () => {
+  it("accepts a message signed by the pinned phone, on a stamp Bob sends with", () => {
     expect(checkIncomingMessage(message(), expected)).toEqual({ ok: true });
+  });
+
+  it("accepts Bob's stamps in a book Bob started", () => {
+    const bobsBook = {
+      ...book,
+      bundleId: "stb_2",
+      initiatorUserId: "usr_bob",
+      recipientUserId: "usr_alice"
+    };
+    const books = { stb_2: bobsBook };
+    for (const stampIndex of [0, 2]) {
+      const candidate = message({ bundleId: "stb_2", stampIndex });
+      expect(checkIncomingMessage(candidate, { ...expected, books })).toEqual({ ok: true });
+    }
+    const wrongWay = message({ bundleId: "stb_2", stampIndex: 1 });
+    const result = checkIncomingMessage(wrongWay, { ...expected, books });
+    expect(result.ok ? "" : result.reason).toContain("only you send with");
+  });
+
+  it("refuses a stamp that is Alice's to send with", () => {
+    for (const stampIndex of [0, 2]) {
+      const result = checkIncomingMessage(message({ stampIndex }), expected);
+      expect(result.ok).toBe(false);
+      expect(result.ok ? "" : result.reason).toContain("only you send with");
+    }
+  });
+
+  it("refuses a stamp number past the end of the book", () => {
+    for (const stampIndex of [3, 5, 9]) {
+      const result = checkIncomingMessage(message({ stampIndex }), expected);
+      expect(result.ok).toBe(false);
+      expect(result.ok ? "" : result.reason).toContain("not in the stamp book");
+    }
+  });
+
+  it("refuses a stamp this phone already crossed out", () => {
+    const books = { stb_1: { ...book, used: [1] } };
+    const result = checkIncomingMessage(message(), { ...expected, books });
+    expect(result.ok).toBe(false);
+    expect(result.ok ? "" : result.reason).toContain("already crossed out");
+  });
+
+  it("checks the stamp index under the signature", () => {
+    // Alice's book of 4 has #2 and #4 for Bob. Moving his message from #2 to
+    // #4 breaks the signature.
+    const books = { stb_1: { ...book, stampCount: 4 } };
+    const moved = { ...message(), stampIndex: 3 };
+    const result = checkIncomingMessage(moved, { ...expected, books });
+    expect(result.ok ? "" : result.reason).toContain("signature");
   });
 
   it("refuses a message the relay wrote or changed", () => {
@@ -114,30 +174,37 @@ describe("incoming message checks", () => {
     }
   });
 
-  it("refuses everything when this phone made no stamp", () => {
-    const result = checkIncomingMessage(message(), { ...expected, stampBundleId: undefined });
+  it("refuses everything when this phone made no stamp book", () => {
+    const result = checkIncomingMessage(message(), { ...expected, books: {} });
     expect(result.ok).toBe(false);
+    expect(result.ok ? "" : result.reason).toContain("did not help make");
+  });
+
+  it("is not fooled by a bundle id that names an object property", () => {
+    const result = checkIncomingMessage(message({ bundleId: "constructor" }), expected);
+    expect(result.ok ? "" : result.reason).toContain("did not help make");
   });
 });
 
 describe("outgoing stamp check", () => {
-  const descriptor: StampBundleDescriptor = {
-    version: STAMP_PROTOCOL_VERSION,
-    sessionId: "ses_1",
-    bundleId: "stb_1",
-    initiatorUserId: "usr_alice",
-    recipientUserId: "usr_bob",
-    shareCount: 2,
-    bundleSequence: 0,
-    createdAtMs: 1_700_000_000_000,
-    state: "ready"
-  };
-  const own = { ownUserId: "usr_alice", stampBundleId: "stb_1", friend: bobPin };
+  const own = { ownUserId: "usr_alice", friend: bobPin };
 
-  it("passes only for this pair and this stamp", () => {
-    expect(checkOutgoingStamp(descriptor, own)).toEqual({ ok: true });
-    expect(checkOutgoingStamp({ ...descriptor, recipientUserId: "usr_mallory" }, own).ok).toBe(false);
-    expect(checkOutgoingStamp({ ...descriptor, initiatorUserId: "usr_bob" }, own).ok).toBe(false);
-    expect(checkOutgoingStamp({ ...descriptor, bundleId: "stb_2" }, own).ok).toBe(false);
+  it("passes only for Alice's own unused stamps in this book", () => {
+    expect(checkOutgoingStamp(book, 0, own)).toEqual({ ok: true });
+    expect(checkOutgoingStamp(book, 2, own)).toEqual({ ok: true });
+    expect(checkOutgoingStamp(book, 1, own).ok).toBe(false);
+    expect(checkOutgoingStamp(book, 3, own).ok).toBe(false);
+    expect(checkOutgoingStamp(book, -1, own).ok).toBe(false);
+    expect(checkOutgoingStamp(undefined, 0, own).ok).toBe(false);
+    expect(checkOutgoingStamp({ ...book, used: [0] }, 0, own).ok).toBe(false);
+    expect(
+      checkOutgoingStamp({ ...book, recipientUserId: "usr_mallory" }, 0, own).ok
+    ).toBe(false);
+  });
+
+  it("follows the book when the friend started it", () => {
+    const bobsBook = { ...book, initiatorUserId: "usr_bob", recipientUserId: "usr_alice" };
+    expect(checkOutgoingStamp(bobsBook, 1, own)).toEqual({ ok: true });
+    expect(checkOutgoingStamp(bobsBook, 0, own).ok).toBe(false);
   });
 });
