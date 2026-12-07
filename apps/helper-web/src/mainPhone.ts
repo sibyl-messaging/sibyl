@@ -835,7 +835,7 @@ class MainPhoneFlow {
       <section class="step message-step" aria-labelledby="send-title">
         <p class="eyebrow">${stampName} · Send</p>
         <h1 id="send-title">Encode with ${stampName}, every part.</h1>
-        <p class="detail">Every part of this stamp must say “You send with this”. If any part says “You read with this”, stop.</p>
+        <p class="detail">On your paper, every part of ${stampName} must end in “Send”. If any part says “Read”, stop.</p>
         <p class="detail">Put this phone out of sight. Write the real message on paper, end it with XX, and encode it.</p>
         <form id="cipher-form" class="cipher-form">
           <label for="ciphertext">Encoded letters only</label>
@@ -858,7 +858,7 @@ class MainPhoneFlow {
         </form>
         <p class="detail">Sibyl fills any unused letters with random ones, so every message looks 26 letters long.</p>
         <p class="privacy-note"><strong>Never type the original message here.</strong></p>
-        <button class="text-button" id="says-read" type="button">A part says “You read with this”</button>
+        <button class="text-button" id="says-read" type="button">A part says “Read”</button>
         <button class="text-button" id="send-back" type="button">Back to stamp book</button>
       </section>
     `);

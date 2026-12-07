@@ -304,8 +304,9 @@ def draw_stamp_strip(
         # A blank line: the person writes the stamp name and part number.
         canvas.setFillColor(MID)
         canvas.setFont("Helvetica", 4.8)
-        canvas.drawString(x + mm(1.5), y + mm(7.2), "STAMP")
-        canvas.drawString(x + label_width - mm(9), y + mm(7.2), "PART")
+        canvas.drawString(x + mm(1.5), y + mm(7.2), "STAMP AND #")
+        canvas.drawString(x + label_width - mm(21), y + mm(7.2), "PART")
+        canvas.drawRightString(x + label_width - mm(1.5), y + mm(7.2), "SEND/READ")
     for i in range(26):
         cell_x = x + label_width + i * cell_width
         canvas.rect(cell_x, y, cell_width, cell_height, stroke=1, fill=0)
@@ -347,7 +348,7 @@ def draw_page_two(canvas: Canvas, page_size: tuple[float, float]) -> None:
         box_height,
         "SEND: real message to encoded letters",
         [
-            "1. Write the real message on paper, 24 letters at most. End it with XX.",
+            "1. Pick a stamp whose parts all say Send. Write the message, at most 24 letters, then XX.",
             "2. Turn the blue KEY arrow to the first number of Part 1.",
             "3. Find the letter on the INNER wheel. Write the OUTER letter below it.",
             "4. Do the next letter with the next number, to the end.",
@@ -387,10 +388,10 @@ def draw_page_two(canvas: Canvas, page_size: tuple[float, float]) -> None:
     canvas.drawString(
         margin,
         strips_top + mm(13),
-        "COPY EACH PART HERE. Write the stamp name and part number first. Numbers run from 00 to 25.",
+        "COPY EACH LINE HERE. First write its heading, like STAMP K7M2QX #1 \u00b7 Part 1 \u00b7 Send. Numbers run from 00 to 25.",
     )
     for row in range(5):
-        draw_stamp_strip(canvas, margin, strips_top - row * mm(13), usable, "", label_width=mm(40))
+        draw_stamp_strip(canvas, margin, strips_top - row * mm(13), usable, "", label_width=mm(50))
 
     canvas.setFillColor(INK)
     canvas.setFont("Helvetica", 7.4)
