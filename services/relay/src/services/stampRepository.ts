@@ -69,7 +69,9 @@ export type StampSendRefusal =
   /** The stamp is for messages the other way. */
   | "wrong_direction"
   /** The stamp already carried a message. */
-  | "used";
+  | "used"
+  /** The message id was already used for another message. */
+  | "duplicate_message_id";
 
 export type StampSendResult =
   | { accepted: true }
@@ -173,6 +175,17 @@ interface BundleRow {
 
 const BUNDLE_COLUMNS = `id, session_id, initiator_user_id, recipient_user_id,
        share_count, stamp_count, bundle_sequence, state, created_at`;
+
+const UNIQUE_VIOLATION = "23505";
+
+function isDuplicateMessageId(error: unknown): boolean {
+  const { code, constraint } = error as { code?: string; constraint?: string };
+  return (
+    code === UNIQUE_VIOLATION &&
+    (constraint === "stamp_book_stamps_message_id_key" ||
+      constraint === "stamp_messages_pkey")
+  );
+}
 
 interface ClaimRow {
   claim_id: string;
@@ -1073,6 +1086,9 @@ export class PostgresStampRelayRepository implements StampRelayRepository {
       return { accepted: true };
     } catch (error) {
       await client.query("ROLLBACK");
+      if (isDuplicateMessageId(error)) {
+        return { accepted: false, reason: "duplicate_message_id" };
+      }
       throw error;
     } finally {
       client.release();
