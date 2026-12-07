@@ -1,7 +1,9 @@
 // End-to-end run of the paper stamp flow against a running relay.
 //
 //   node scripts/e2e-stamps.mjs          honest relay: both people make a
-//                                        2-part stamp, send, and decode
+//                                        stamp book of 3 stamps with 2 parts,
+//                                        both send at once, both decode, and
+//                                        the book ends used up
 //   node scripts/e2e-stamps.mjs --mitm   a relay that swaps borrowed-phone
 //                                        keys: the check codes must differ
 //                                        and the stamp must end "failed"
@@ -21,6 +23,7 @@ import {
   padStampCiphertext,
   signStampCiphertextMessage,
   STAMP_PROTOCOL_VERSION,
+  stampUseFor,
   verifyStampCiphertextMessageSignature
 } from "@sibyl/protocol";
 import { HelperCryptoSession, HelperPairing } from "@sibyl/protocol/helper";
@@ -29,6 +32,7 @@ import nacl from "tweetnacl";
 const RELAY_URL = (process.env.RELAY_URL ?? "http://127.0.0.1:8080").replace(/\/$/, "");
 const MITM = process.argv.includes("--mitm");
 const SHARE_COUNT = 2;
+const STAMP_COUNT = 3;
 const POLL_MS = 150;
 const STEP_TIMEOUT_MS = 30_000;
 
@@ -129,14 +133,15 @@ class PartAttacker {
   }
 }
 
-/** One borrowed phone, driven the way apps/helper-web/src/main.ts drives it. */
+/** One borrowed phone, driven the way apps/stamp-helper/src/main.ts drives it. */
 class BorrowedPhone {
   static async create(name, attacker) {
     const phone = new BorrowedPhone();
     phone.name = name;
     phone.attacker = attacker;
     phone.session = await HelperCryptoSession.create();
-    phone.pairing = new HelperPairing(phone.session);
+    // Made from the first status that names the stamp book, like the page.
+    phone.pairing = null;
     phone.registration = await post("/v2/stamp-helpers/register", {
       hpkePublicKey: bytesToBase64(phone.session.publicKey),
       checkCommitment: bytesToBase64(phone.session.checkCommitment)
@@ -158,7 +163,15 @@ class BorrowedPhone {
   async runUntilCode() {
     const deadline = Date.now() + STEP_TIMEOUT_MS;
     while (Date.now() < deadline) {
-      const action = await this.pairing.observe(await this.status(), Date.now());
+      const status = await this.status();
+      if (!this.pairing) {
+        if (status.stampCount === null) {
+          await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+          continue;
+        }
+        this.pairing = new HelperPairing(this.session, status.stampCount);
+      }
+      const action = await this.pairing.observe(status, Date.now());
       if (action.type === "publish_encapsulation") {
         await post("/v2/stamp-helpers/encapsulation", {
           registrationToken: this.token,
@@ -218,9 +231,14 @@ async function main() {
   const bob = await person(`bob_${suffix}`);
   const conversationId = await makeConversation(alice, bob);
 
-  const created = await post("/v2/stamp-bundles", { conversationId, shareCount: SHARE_COUNT }, alice.token);
+  const created = await post(
+    "/v2/stamp-bundles",
+    { conversationId, shareCount: SHARE_COUNT, stampCount: STAMP_COUNT },
+    alice.token
+  );
   const bundleId = created.descriptor.bundleId;
   assert.equal(created.descriptor.version, STAMP_PROTOCOL_VERSION);
+  assert.equal(created.descriptor.stampCount, STAMP_COUNT);
   const bobSetup = (await get(`/v2/stamp-bundles/active?conversationId=${encodeURIComponent(conversationId)}`, bob.token)).setup;
   assert.equal(bobSetup.descriptor.bundleId, bundleId);
 
@@ -288,6 +306,7 @@ async function main() {
         messageId: `msg_${randomUUID().replace(/-/g, "")}`,
         conversationId,
         bundleId,
+        stampIndex: 0,
         senderUserId: alice.userId,
         recipientUserId: bob.userId,
         ciphertext: "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
@@ -301,8 +320,10 @@ async function main() {
     return;
   }
 
-  const aliceStamps = [];
-  const bobStamps = [];
+  // Each person's paper: one line per stamp and part, with the word each
+  // borrowed phone wrote above it.
+  const alicePaper = Array.from({ length: STAMP_COUNT }, () => []);
+  const bobPaper = Array.from({ length: STAMP_COUNT }, () => []);
   for (const { part, alice: aliceAction, bob: bobAction } of actions) {
     assert.equal(aliceAction.type, "compare_codes");
     assert.equal(aliceAction.checkCode, bobAction.checkCode, "honest phones show the same code");
@@ -310,55 +331,106 @@ async function main() {
     const bobResult = part.bobPhone.pairing.checkTypedCode(aliceAction.checkCode);
     assert.equal(aliceResult.result, "match");
     assert.equal(bobResult.result, "match");
+    assert.equal(aliceResult.stamps.length, STAMP_COUNT);
     assert.deepEqual(aliceResult.stamps, bobResult.stamps);
-    aliceStamps.push(aliceResult.stamps[0]);
-    bobStamps.push(bobResult.stamps[0]);
+    assert.equal(aliceResult.role, "initiator");
+    assert.equal(bobResult.role, "recipient");
+    for (let stampIndex = 0; stampIndex < STAMP_COUNT; stampIndex += 1) {
+      alicePaper[stampIndex].push({
+        use: stampUseFor(aliceResult.role, stampIndex),
+        values: aliceResult.stamps[stampIndex]
+      });
+      bobPaper[stampIndex].push({
+        use: stampUseFor(bobResult.role, stampIndex),
+        values: bobResult.stamps[stampIndex]
+      });
+    }
     for (const phone of [part.alicePhone, part.bobPhone]) {
       await post("/v2/stamp-helpers/confirm", { registrationToken: phone.token });
     }
   }
+  // #1 and #3 say "Send" on every part of Alice's paper, #2 on Bob's.
+  const uses = (paper) => paper.map((parts) => [...new Set(parts.map((item) => item.use))].join("/"));
+  assert.deepEqual(uses(alicePaper), ["send", "read", "send"]);
+  assert.deepEqual(uses(bobPaper), ["read", "send", "read"]);
+  const values = (paper, stampIndex) => paper[stampIndex].map((item) => item.values);
 
   const ready = await get(`/v2/stamp-bundles/${encodeURIComponent(bundleId)}`, alice.token);
   assert.equal(ready.state, "ready");
-
-  // Alice encodes on paper and types only the scrambled letters.
-  const ciphertext = padStampCiphertext(encodeWithStampBundle("MEETATNINEXX", aliceStamps));
-  assert.equal(ciphertext.length, 26);
-  const message = signStampCiphertextMessage(
-    {
-      version: STAMP_PROTOCOL_VERSION,
-      messageId: `msg_${randomUUID().replace(/-/g, "")}`,
-      conversationId,
-      bundleId,
-      senderUserId: alice.userId,
-      recipientUserId: bob.userId,
-      ciphertext,
-      createdAtMs: Date.now(),
-      senderSigningKeyId: alice.deviceId
-    },
-    alice.signing.secretKey
+  const listed = await get(`/v2/stamp-books?conversationId=${encodeURIComponent(conversationId)}`, bob.token);
+  assert.deepEqual(
+    listed.books.find((book) => book.descriptor.bundleId === bundleId).stamps.map((stamp) => stamp.senderUserId),
+    [alice.userId, bob.userId, alice.userId]
   );
-  await post("/v2/stamp-messages", message, alice.token);
+
+  // A person encodes on paper with every part of one stamp and types only the
+  // scrambled letters.
+  const message = (sender, recipient, stampIndex, paper, text) =>
+    signStampCiphertextMessage(
+      {
+        version: STAMP_PROTOCOL_VERSION,
+        messageId: `msg_${randomUUID().replace(/-/g, "")}`,
+        conversationId,
+        bundleId,
+        stampIndex,
+        senderUserId: sender.userId,
+        recipientUserId: recipient.userId,
+        ciphertext: padStampCiphertext(encodeWithStampBundle(text, values(paper, stampIndex))),
+        createdAtMs: Date.now(),
+        senderSigningKeyId: sender.deviceId
+      },
+      sender.signing.secretKey
+    );
+
+  /** The receiving main phone's checks, then decoding on paper. */
+  async function readMessage(reader, sender, stampIndex, paper) {
+    const pending = await get("/v2/stamp-messages", reader.token);
+    const received = pending.messages.find(
+      (item) => item.bundleId === bundleId && item.stampIndex === stampIndex
+    );
+    assert.ok(received, `${reader.username} receives the message on #${stampIndex + 1}`);
+    const entry = await get(`/v1/users/lookup?username=${encodeURIComponent(sender.username)}`, reader.token);
+    const device = entry.devices.find((item) => item.id === received.senderSigningKeyId);
+    assert.ok(device, "the lookup lists the device that signed");
+    assert.equal(device.signingPublicKey, bytesToBase64(sender.signing.publicKey));
+    assert.ok(verifyStampCiphertextMessageSignature(received, base64ToBytes(device.signingPublicKey)));
+    assert.ok(paper[stampIndex].every((item) => item.use === "read"), "every part says read");
+    const decoded = decodeWithStampBundle(received.ciphertext, values(paper, stampIndex));
+    await post("/v2/stamp-messages/ack", { messageId: received.messageId }, reader.token);
+    return decoded.slice(0, decoded.indexOf("XX"));
+  }
+
+  // Alice sends with #1 while Bob sends with #2, at the same moment.
+  await Promise.all([
+    post("/v2/stamp-messages", message(alice, bob, 0, alicePaper, "MEETATNINEXX"), alice.token),
+    post("/v2/stamp-messages", message(bob, alice, 1, bobPaper, "BRINGTEAXX"), bob.token)
+  ]);
+  assert.equal(await readMessage(bob, alice, 0, bobPaper), "MEETATNINE");
+  assert.equal(await readMessage(alice, bob, 1, alicePaper), "BRINGTEA");
+
+  // #3 is Alice's: Bob cannot send with it, even though it is unused.
   await assert.rejects(
-    post("/v2/stamp-messages", { ...message, messageId: `msg_${randomUUID().replace(/-/g, "")}` }, alice.token),
-    (error) => error.status === 409 || error.status === 401,
-    "a stamp can only be used once"
+    post("/v2/stamp-messages", message(bob, alice, 2, bobPaper, "NOXX"), bob.token),
+    (error) => error.status === 409 && /other way/.test(error.message),
+    "a stamp for the other direction is refused"
   );
 
-  const pending = await get("/v2/stamp-messages", bob.token);
-  const received = pending.messages.find((item) => item.bundleId === bundleId);
-  assert.ok(received, "Bob receives the message");
-  // Bob checks the signature against the key the relay's directory gives for
-  // Alice, as the main-phone page does before it shows any letters.
-  const aliceEntry = await get(`/v1/users/lookup?username=${encodeURIComponent(alice.username)}`, bob.token);
-  const aliceDevice = aliceEntry.devices.find((device) => device.id === received.senderSigningKeyId);
-  assert.ok(aliceDevice, "the lookup lists the device that signed");
-  assert.equal(aliceDevice.signingPublicKey, bytesToBase64(alice.signing.publicKey));
-  assert.ok(verifyStampCiphertextMessageSignature(received, base64ToBytes(aliceDevice.signingPublicKey)));
-  const decoded = decodeWithStampBundle(received.ciphertext, bobStamps);
-  assert.ok(decoded.startsWith("MEETATNINEXX"), `Bob decodes the message (got ${decoded})`);
-  await post("/v2/stamp-messages/ack", { messageId: received.messageId }, bob.token);
-  console.log(`Honest: codes matched, stamp ready, Bob read ${decoded.slice(0, decoded.indexOf("XX"))}. OK`);
+  // Alice sends with #3, the last stamp.
+  await post("/v2/stamp-messages", message(alice, bob, 2, alicePaper, "SEEYOUXX"), alice.token);
+  assert.equal(await readMessage(bob, alice, 2, bobPaper), "SEEYOU");
+
+  // Bob cannot send with #1: it is Alice's, it is used, and the book is
+  // used up.
+  await assert.rejects(
+    post("/v2/stamp-messages", message(bob, alice, 0, bobPaper, "NOXX"), bob.token),
+    (error) => error.status === 409,
+    "#1 is refused for Bob"
+  );
+  const finished = await get(`/v2/stamp-bundles/${encodeURIComponent(bundleId)}`, alice.token);
+  assert.equal(finished.state, "consumed");
+  console.log(
+    "Honest: codes matched, 3 stamps ready, Alice and Bob sent at once, Bob read MEETATNINE and SEEYOU, Alice read BRINGTEA, wrong-direction stamps refused, book used up. OK"
+  );
 }
 
 main().catch((error) => {
