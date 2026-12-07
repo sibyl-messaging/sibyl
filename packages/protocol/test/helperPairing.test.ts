@@ -44,6 +44,7 @@ interface View {
   peer: PublicSide;
   encapsulation: Uint8Array | null;
   state?: StampHelperStatus["state"];
+  stampCount?: number | null;
 }
 
 function status(own: HelperCryptoSession, view: View): StampHelperStatus {
@@ -56,6 +57,7 @@ function status(own: HelperCryptoSession, view: View): StampHelperStatus {
     shareIndex: view.context.shareIndex,
     role: view.role,
     shareContext: view.context,
+    stampCount: view.stampCount === undefined ? 1 : view.stampCount,
     ownHpkePublicKey: bytesToBase64(own.publicKey),
     peerHpkePublicKey: bytesToBase64(view.peer.publicKey),
     hpkeEncapsulation: view.encapsulation ? bytesToBase64(view.encapsulation) : null,
@@ -100,17 +102,20 @@ async function drive(
   throw new Error("state machine did not settle");
 }
 
-async function honestPair(contexts = { alice: CONTEXT, bob: CONTEXT }) {
+async function honestPair(
+  contexts = { alice: CONTEXT, bob: CONTEXT },
+  stampCount = 1
+) {
   const alice = await HelperCryptoSession.create();
   const bob = await HelperCryptoSession.create();
-  const alicePairing = new HelperPairing(alice);
-  const bobPairing = new HelperPairing(bob);
+  const alicePairing = new HelperPairing(alice, stampCount);
+  const bobPairing = new HelperPairing(bob, stampCount);
   let encapsulation: Uint8Array | null = null;
   const aliceSide = publicSide(alice);
   const bobSide = publicSide(bob);
 
-  const aliceView = (): View => ({ role: "initiator", context: contexts.alice, peer: bobSide, encapsulation });
-  const bobView = (): View => ({ role: "recipient", context: contexts.bob, peer: aliceSide, encapsulation });
+  const aliceView = (): View => ({ role: "initiator", context: contexts.alice, peer: bobSide, encapsulation, stampCount });
+  const bobView = (): View => ({ role: "recipient", context: contexts.bob, peer: aliceSide, encapsulation, stampCount });
 
   let aliceAction = await drive(alicePairing, alice, aliceView, (enc) => { encapsulation = enc; }, (n) => { aliceSide.nonce = n; });
   let bobAction = await drive(bobPairing, bob, bobView, () => undefined, (n) => { bobSide.nonce = n; });
@@ -219,6 +224,20 @@ describe("helper pairing with an honest relay", () => {
     expect(alicePairing.checkTypedCode(wrong)).toEqual({ result: "retry" });
     expect(alicePairing.checkTypedCode(wrong)).toEqual({ result: "mismatch" });
     expect(alicePairing.isReleased).toBe(false);
+  });
+
+  it("releases one line per stamp and the side each phone latched", async () => {
+    const { aliceAction, bobAction, alicePairing, bobPairing } = await honestPair(undefined, 3);
+    const aliceResult = alicePairing.checkTypedCode(codeOf(bobAction));
+    const bobResult = bobPairing.checkTypedCode(codeOf(aliceAction));
+    if (aliceResult.result !== "match" || bobResult.result !== "match") {
+      throw new Error("expected both phones to match");
+    }
+    expect(aliceResult.role).toBe("initiator");
+    expect(bobResult.role).toBe("recipient");
+    expect(aliceResult.stamps).toHaveLength(3);
+    expect(aliceResult.stamps).toEqual(bobResult.stamps);
+    expect(new Set(aliceResult.stamps.map((line) => line.join(","))).size).toBe(3);
   });
 
   it("gives different codes when the relay relabels one side's part", async () => {
@@ -351,6 +370,35 @@ describe("helper pairing against a relay that swaps keys", () => {
       await drive(fresh, bob, view, () => undefined, () => undefined);
       change();
       expect(await fresh.observe(status(bob, view()), NOW)).toMatchObject({ failure: "tampered" });
+    }
+  });
+
+  it("treats a stamp count that changes, or goes missing, as tampering", async () => {
+    const alice = await HelperCryptoSession.create();
+    const bob = await HelperCryptoSession.create();
+    const view: View = { role: "initiator", context: CONTEXT, peer: publicSide(bob), encapsulation: null, stampCount: 3 };
+    expect(
+      await new HelperPairing(alice, 3).observe(status(alice, { ...view, state: "waiting_for_partner", stampCount: 2 }), NOW)
+    ).toMatchObject({ failure: "tampered" });
+    expect(
+      await new HelperPairing(alice, 3).observe(status(alice, { ...view, stampCount: null }), NOW)
+    ).toMatchObject({ failure: "tampered" });
+
+    const pairing = new HelperPairing(alice, 3);
+    expect(await pairing.observe(status(alice, { ...view, state: "waiting_for_partner" }), NOW)).toEqual({
+      type: "wait",
+      stage: "partner"
+    });
+    await pairing.observe(status(alice, view), NOW);
+    expect(await pairing.observe(status(alice, { ...view, stampCount: 4 }), NOW)).toMatchObject({
+      failure: "tampered"
+    });
+  });
+
+  it("refuses an impossible number of stamps", async () => {
+    const alice = await HelperCryptoSession.create();
+    for (const bad of [0, 11, 2.5]) {
+      expect(() => new HelperPairing(alice, bad)).toThrow("out of range");
     }
   });
 

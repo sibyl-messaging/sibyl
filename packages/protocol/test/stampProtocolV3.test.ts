@@ -9,14 +9,19 @@ import {
   decodeWithStampShare,
   deriveStampShare,
   encodeStampShareContext,
+  encodeStampCiphertextMessageForSigning,
   encodeWithStampBundle,
   encodeWithStampShare,
+  formatStampName,
   formatStampShare,
   formatPublicStampLabel,
   mapUniformBytesToStampValues,
   padStampCiphertext,
   parseStampShare,
   signStampCiphertextMessage,
+  stampDirection,
+  stampSenderRole,
+  stampUseFor,
   unsignedStampCiphertextMessageSchema,
   verifyStampCiphertextMessageSignature,
   type StampBundleDescriptor,
@@ -51,6 +56,7 @@ const UNSIGNED_MESSAGE: UnsignedStampCiphertextMessage = {
   messageId: "message_test_001",
   conversationId: "conversation_alice_bob",
   bundleId: "bundle_test_001",
+  stampIndex: 0,
   senderUserId: "alice",
   recipientUserId: "bob",
   ciphertext: "PLMXO",
@@ -65,6 +71,7 @@ const READY_BUNDLE: StampBundleDescriptor = {
   initiatorUserId: "alice",
   recipientUserId: "bob",
   shareCount: 2,
+  stampCount: 3,
   bundleSequence: 7,
   createdAtMs: 1_749_999_999_000,
   state: "ready"
@@ -113,6 +120,46 @@ describe("public paper stamp labels", () => {
     expect(formatPublicStampLabel("bundle_test_001")).not.toBe(
       formatPublicStampLabel("bundle_test_002")
     );
+  });
+
+  it("numbers each stamp of a book from 1", () => {
+    expect(formatStampName("bundle_test_001", 0)).toBe("STAMP MZT9VE #1");
+    expect(formatStampName("bundle_test_001", 9)).toBe("STAMP MZT9VE #10");
+    expect(() => formatStampName("bundle_test_001", 10)).toThrow("out of range");
+  });
+});
+
+describe("stamp book direction", () => {
+  it("gives even stamps to the person who started and odd ones to the other", () => {
+    expect([0, 1, 2, 3, 9].map(stampSenderRole)).toEqual([
+      "initiator",
+      "recipient",
+      "initiator",
+      "recipient",
+      "recipient"
+    ]);
+    for (const bad of [-1, 10, 1.5, Number.NaN]) {
+      expect(() => stampSenderRole(bad)).toThrow("out of range");
+    }
+  });
+
+  it("tells each side whether it sends or reads", () => {
+    expect([0, 1, 2].map((index) => stampUseFor("initiator", index))).toEqual([
+      "send",
+      "read",
+      "send"
+    ]);
+    expect([0, 1, 2].map((index) => stampUseFor("recipient", index))).toEqual([
+      "read",
+      "send",
+      "read"
+    ]);
+  });
+
+  it("names the sender and recipient of each stamp", () => {
+    const people = { initiatorUserId: "alice", recipientUserId: "bob" };
+    expect(stampDirection(people, 0)).toEqual({ senderUserId: "alice", recipientUserId: "bob" });
+    expect(stampDirection(people, 1)).toEqual({ senderUserId: "bob", recipientUserId: "alice" });
   });
 });
 
@@ -181,10 +228,26 @@ describe("bundle lifecycle and recipient binding", () => {
     expect(() => assertStampBundleUsable("consumed")).toThrow();
   });
 
-  it("accepts only the intended sender, recipient, and bundle", () => {
+  it("accepts only the intended sender, recipient, stamp, and bundle", () => {
     expect(() =>
       assertStampMessageCanUseBundle(UNSIGNED_MESSAGE, READY_BUNDLE)
     ).not.toThrow();
+    const fromBob = {
+      ...UNSIGNED_MESSAGE,
+      stampIndex: 1,
+      senderUserId: "bob",
+      recipientUserId: "alice"
+    };
+    expect(() => assertStampMessageCanUseBundle(fromBob, READY_BUNDLE)).not.toThrow();
+    expect(() =>
+      assertStampMessageCanUseBundle({ ...fromBob, stampIndex: 2 }, READY_BUNDLE)
+    ).toThrow("different sender");
+    expect(() =>
+      assertStampMessageCanUseBundle({ ...UNSIGNED_MESSAGE, stampIndex: 1 }, READY_BUNDLE)
+    ).toThrow("different sender");
+    expect(() =>
+      assertStampMessageCanUseBundle({ ...UNSIGNED_MESSAGE, stampIndex: 4 }, READY_BUNDLE)
+    ).toThrow("no stamp with that index");
     expect(() =>
       assertStampMessageCanUseBundle(
         { ...UNSIGNED_MESSAGE, recipientUserId: "mallory" },
@@ -219,6 +282,45 @@ describe("signed ciphertext-only messages", () => {
         publicKey
       )
     ).toBe(false);
+  });
+
+  it("matches the fixed signing bytes and signature vector", () => {
+    const privateKey = Uint8Array.from({ length: 32 }, (_, index) => index);
+    expect(Buffer.from(ed25519.getPublicKey(privateKey)).toString("hex")).toBe(
+      "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
+    );
+    expect(
+      new TextDecoder().decode(encodeStampCiphertextMessageForSigning(UNSIGNED_MESSAGE))
+    ).toBe(
+      '["sibyl/stamp-ciphertext-message/v4",["version",3],["messageId","message_test_001"],' +
+        '["conversationId","conversation_alice_bob"],["bundleId","bundle_test_001"],' +
+        '["stampIndex",0],["senderUserId","alice"],["recipientUserId","bob"],' +
+        '["ciphertext","PLMXO"],["createdAtMs",1750000000000],' +
+        '["senderSigningKeyId","alice_signing_key_001"]]'
+    );
+    const signed = signStampCiphertextMessage(UNSIGNED_MESSAGE, privateKey);
+    expect(Buffer.from(signed.signature, "base64").toString("hex")).toBe(
+      "fe2abe15a5337e7f109dcfb4acef00239f02363dba024198fe5b4bb664be7ab9" +
+        "0a0a9d17172df4f2242ae461833ebe7c0a502e5b9384892291baec8367b6be0a"
+    );
+  });
+
+  it("signs the stamp index, so moving a message to another stamp breaks it", () => {
+    const privateKey = Uint8Array.from({ length: 32 }, (_, index) => index);
+    const publicKey = ed25519.getPublicKey(privateKey);
+    const signed = signStampCiphertextMessage(UNSIGNED_MESSAGE, privateKey);
+    for (const stampIndex of [1, 2, 9]) {
+      expect(
+        verifyStampCiphertextMessageSignature({ ...signed, stampIndex }, publicKey)
+      ).toBe(false);
+    }
+  });
+
+  it("requires a stamp index from 0 to 9", () => {
+    const { stampIndex: _stampIndex, ...withoutIndex } = UNSIGNED_MESSAGE;
+    for (const bad of [withoutIndex, { ...UNSIGNED_MESSAGE, stampIndex: 10 }, { ...UNSIGNED_MESSAGE, stampIndex: -1 }, { ...UNSIGNED_MESSAGE, stampIndex: 0.5 }]) {
+      expect(() => unsignedStampCiphertextMessageSchema.parse(bad)).toThrow();
+    }
   });
 
   it("rejects plaintext and other undeclared payload fields", () => {

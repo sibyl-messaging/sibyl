@@ -5,13 +5,30 @@ import {
   CHECK_NONCE_BYTES,
   HELPER_ENCAPSULATION_BYTES,
   HELPER_PUBLIC_KEY_BYTES,
+  STAMP_DEFAULT_STAMP_COUNT,
   STAMP_LENGTH,
   STAMP_MAX_SHARE_COUNT,
+  STAMP_MAX_STAMP_COUNT,
   STAMP_MIN_SHARE_COUNT,
+  STAMP_MIN_STAMP_COUNT,
   STAMP_PROTOCOL_VERSION
 } from "./constants.js";
 
 const identifierSchema = z.string().min(1).max(200);
+
+/** How many stamps one setup makes: one message each. */
+export const stampCountSchema = z
+  .number()
+  .int()
+  .min(STAMP_MIN_STAMP_COUNT)
+  .max(STAMP_MAX_STAMP_COUNT);
+
+/** Which stamp of a book, from 0. People see it as #1, #2, ... */
+export const stampIndexSchema = z
+  .number()
+  .int()
+  .min(0)
+  .max(STAMP_MAX_STAMP_COUNT - 1);
 
 export const stampShareSchema = z
   .array(z.number().int().min(0).max(25))
@@ -61,6 +78,7 @@ export const stampBundleDescriptorSchema = z
       .int()
       .min(STAMP_MIN_SHARE_COUNT)
       .max(STAMP_MAX_SHARE_COUNT),
+    stampCount: stampCountSchema,
     bundleSequence: z.number().int().nonnegative(),
     createdAtMs: z.number().int().positive(),
     state: stampBundleStateSchema
@@ -106,11 +124,13 @@ export const createStampBundleRequestSchema = z
       .number()
       .int()
       .min(STAMP_MIN_SHARE_COUNT)
-      .max(STAMP_MAX_SHARE_COUNT)
+      .max(STAMP_MAX_SHARE_COUNT),
+    stampCount: stampCountSchema.default(STAMP_DEFAULT_STAMP_COUNT)
   })
   .strict();
 
-export type CreateStampBundleRequest = z.infer<
+/** What a client sends. Leaving out stampCount makes the default number. */
+export type CreateStampBundleRequest = z.input<
   typeof createStampBundleRequestSchema
 >;
 
@@ -295,6 +315,8 @@ export const stampHelperStatusSchema = z
       .nullable(),
     role: stampHelperRoleSchema.nullable(),
     shareContext: stampShareContextSchema.nullable(),
+    // How many stamps this setup makes. Null until the phone is linked.
+    stampCount: stampCountSchema.nullable(),
     ownHpkePublicKey: helperPublicKeySchema.nullable(),
     peerHpkePublicKey: helperPublicKeySchema.nullable(),
     hpkeEncapsulation: helperEncapsulationSchema.nullable(),
@@ -315,6 +337,7 @@ export const unsignedStampCiphertextMessageSchema = z
     messageId: identifierSchema,
     conversationId: identifierSchema,
     bundleId: identifierSchema,
+    stampIndex: stampIndexSchema,
     senderUserId: identifierSchema,
     recipientUserId: identifierSchema,
     ciphertext: z.string().regex(/^[A-Z]{1,26}$/),
@@ -335,3 +358,33 @@ export const signedStampCiphertextMessageSchema =
 export type SignedStampCiphertextMessage = z.infer<
   typeof signedStampCiphertextMessageSchema
 >;
+
+/** One stamp of a ready stamp book, as the relay lists it. */
+export const stampBookStampSchema = z
+  .object({
+    stampIndex: stampIndexSchema,
+    senderUserId: identifierSchema,
+    recipientUserId: identifierSchema,
+    used: z.boolean()
+  })
+  .strict();
+
+export type StampBookStamp = z.infer<typeof stampBookStampSchema>;
+
+export const stampBookSchema = z
+  .object({
+    descriptor: stampBundleDescriptorSchema,
+    stamps: z.array(stampBookStampSchema).max(STAMP_MAX_STAMP_COUNT)
+  })
+  .strict();
+
+export type StampBook = z.infer<typeof stampBookSchema>;
+
+/** Every ready stamp book of one conversation. */
+export const stampBookListSchema = z
+  .object({
+    books: z.array(stampBookSchema)
+  })
+  .strict();
+
+export type StampBookList = z.infer<typeof stampBookListSchema>;

@@ -8,7 +8,8 @@ import {
   CHECK_EXPORT_BYTES,
   CHECK_NONCE_BYTES,
   HELPER_ENCAPSULATION_BYTES,
-  HELPER_PUBLIC_KEY_BYTES
+  HELPER_PUBLIC_KEY_BYTES,
+  STAMP_MAX_STAMP_COUNT
 } from "../stamp/constants.js";
 import { deriveStampShare } from "../stamp/derive.js";
 import type { StampShare, StampShareContext } from "../stamp/types.js";
@@ -17,7 +18,8 @@ import { utf8ToBytes } from "../utils/encoding.js";
 const STAMP_EXPORTER_CONTEXT = utf8ToBytes("sibyl/stamp-exporter/v3");
 const CHECK_EXPORTER_CONTEXT = utf8ToBytes("sibyl/check-code/v3");
 const STAMP_EXPORT_BYTES = 32;
-const MAX_STAMPS_PER_PAIR = 10;
+// One line per stamp of the book, so at most as many as a book holds.
+const MAX_STAMPS_PER_PAIR = STAMP_MAX_STAMP_COUNT;
 
 export type RandomBytes = (length: number) => Uint8Array;
 

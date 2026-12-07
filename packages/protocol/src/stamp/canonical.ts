@@ -1,4 +1,5 @@
 import { utf8ToBytes } from "../utils/encoding.js";
+import { STAMP_MESSAGE_FORMAT } from "./constants.js";
 import {
   stampShareContextSchema,
   unsignedStampCiphertextMessageSchema,
@@ -28,17 +29,22 @@ export function encodeStampShareContext(
   );
 }
 
+/**
+ * The bytes a main phone signs. The stamp index is signed too, so a relay
+ * cannot move a message to another stamp of the same book.
+ */
 export function encodeStampCiphertextMessageForSigning(
   input: UnsignedStampCiphertextMessage
 ): Uint8Array {
   const message = unsignedStampCiphertextMessageSchema.parse(input);
   return utf8ToBytes(
     JSON.stringify([
-      "sibyl/stamp-ciphertext-message/v3",
+      STAMP_MESSAGE_FORMAT,
       ["version", message.version],
       ["messageId", message.messageId],
       ["conversationId", message.conversationId],
       ["bundleId", message.bundleId],
+      ["stampIndex", message.stampIndex],
       ["senderUserId", message.senderUserId],
       ["recipientUserId", message.recipientUserId],
       ["ciphertext", message.ciphertext],

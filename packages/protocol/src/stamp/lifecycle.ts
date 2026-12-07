@@ -1,3 +1,4 @@
+import { stampDirection } from "./direction.js";
 import {
   stampBundleDescriptorSchema,
   stampBundleStateSchema,
@@ -54,10 +55,14 @@ export function assertStampMessageCanUseBundle(
   if (message.bundleId !== bundle.bundleId) {
     throw new Error("Message uses a different stamp bundle");
   }
-  if (message.senderUserId !== bundle.initiatorUserId) {
-    throw new Error("Stamp bundle belongs to a different sender");
+  if (message.stampIndex >= bundle.stampCount) {
+    throw new Error("Stamp bundle has no stamp with that index");
   }
-  if (message.recipientUserId !== bundle.recipientUserId) {
-    throw new Error("Stamp bundle belongs to a different recipient");
+  const direction = stampDirection(bundle, message.stampIndex);
+  if (message.senderUserId !== direction.senderUserId) {
+    throw new Error("Stamp belongs to a different sender");
+  }
+  if (message.recipientUserId !== direction.recipientUserId) {
+    throw new Error("Stamp belongs to a different recipient");
   }
 }
