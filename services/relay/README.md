@@ -12,22 +12,32 @@ Protocol v3 does not define any relay field for readable message text, derived p
 
 Older encrypted-envelope and queue routes remain for the legacy mobile experiment. See [`docs/legacy.md`](../../docs/legacy.md).
 
+## Stamp books
+
+One setup makes a stamp book: `stampCount` stamps (1 to 10, default 3), one message each. Every borrowed phone of the setup gets the count in its status and shows one line of 26 numbers per stamp. Stamp index `i` (shown as `#i+1`) is for a message from the setup's initiator to its recipient when `i` is even, and back when `i` is odd: `stampSenderRole` in `@sibyl/protocol` is the only place that rule lives.
+
+- The setup window stays 30 minutes. A `ready` book lasts until every stamp in it is used; sending does not need the window.
+- When a book becomes ready, the relay makes one `stamp_book_stamps` row per stamp with its sender and recipient. `POST /v2/stamp-messages` names a `stampIndex` (it is signed). The relay uses exactly one row with a conditional `UPDATE` in the transaction that stores the message, so a stamp carries one message even when it is sent twice at once. A stamp for the other direction, a used stamp, or a number outside the book gets 409.
+- The book becomes `consumed` when its last stamp is used.
+- `GET /v2/stamp-books?conversationId=` lists the caller's ready books in one of their conversations, oldest first, with each stamp's sender, recipient and whether it was used. `GET /v2/stamp-bundles/active` returns only a setup still being made.
+- A `ready` bundle made before stamp books counts as a book of one stamp: index 0, initiator to recipient.
+
 ## Retention: what the relay forgets, and when
 
 | When | What is deleted |
 | --- | --- |
 | Both helpers of a part confirm | That part's HPKE encapsulation, both helpers' public keys, check commitments and check nonces. Same transaction as the confirmation. |
 | A helper stops the stamp (`abort`, stamp becomes `failed`) | The same key material for every part of that stamp. |
-| The recipient acknowledges a message | The message row. The stamp stays `consumed`, and only a `ready` stamp accepts a message, so the stamp can never send again. A repeated acknowledgement still returns `{ "ok": true }`. |
+| The recipient acknowledges a message | The message row. Its stamp stays used in `stamp_book_stamps`, so it can never carry another message. A repeated acknowledgement still returns `{ "ok": true }`. |
 | A stamp's 30-minute setup window passes while it is `proposed` or `pairing` | The stamp is marked `expired`. Its key material is deleted an hour later, once no helper of it can still be polling. |
 | 7 days after it was accepted | A message nobody acknowledged. |
 | 1 hour after it expired | A helper registration (with any key, commitment and nonce still on it) and a helper link request. |
-| 30 days after it finished | A `consumed`, `failed` or `expired` stamp with its parts, sides, link requests and messages. |
+| 30 days after it finished | A finished stamp book (`consumed`: every stamp used; or `failed` or `expired` during setup) with its parts, sides, stamps, link requests and messages. |
 | Expired | Sign-in challenges and refresh tokens. |
 | 7 days | Legacy `delivery_audit` rows. |
 | The window ends | Rate-limit counters. |
 
-What stays after a part is confirmed: ids, roles, states, and when each helper joined, revealed and confirmed. Helper status keeps returning `role`, `shareContext`, `pairId`, `bundleId` and `shareIndex`; the deleted fields come back as `null`, and only ever together with state `confirmed` (part confirmed) or `failed` (stamp stopped). That is the one case where the helper phone accepts a value it saw before going missing. A repeated `confirm` after the deletion still succeeds, and a late repeat of `reveal` from a confirmed helper returns its status. `ready` stamps whose setup window passed are not marked `expired` and are not deleted by these rules.
+What stays after a part is confirmed: ids, roles, states, and when each helper joined, revealed and confirmed. Helper status keeps returning `role`, `shareContext`, `pairId`, `bundleId` and `shareIndex`; the deleted fields come back as `null`, and only ever together with state `confirmed` (part confirmed) or `failed` (stamp stopped). That is the one case where the helper phone accepts a value it saw before going missing. A repeated `confirm` after the deletion still succeeds, and a late repeat of `reveal` from a confirmed helper returns its status. A `ready` stamp book is never marked `expired` or deleted by these rules, however old: it lasts until its last stamp is used.
 
 ### The sweep
 

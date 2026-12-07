@@ -90,6 +90,46 @@ ALTER TABLE stamp_bundles
 ALTER TABLE stamp_bundles
   ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ;
 
+-- Stamp books: one setup makes stamp_count stamps, one message each. Bundles
+-- made before stamp books made one stamp. expires_at stays the end of the
+-- setup window; a ready book lasts until every stamp in it is used, and
+-- consumed_message_id is no longer written (stamp_book_stamps names the
+-- message of each stamp).
+ALTER TABLE stamp_bundles
+  ADD COLUMN IF NOT EXISTS stamp_count SMALLINT NOT NULL DEFAULT 1;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conrelid = 'stamp_bundles'::regclass
+      AND conname = 'stamp_bundles_stamp_count_check'
+  ) THEN
+    ALTER TABLE stamp_bundles
+      ADD CONSTRAINT stamp_bundles_stamp_count_check
+      CHECK (stamp_count BETWEEN 1 AND 10);
+  END IF;
+END
+$$;
+
+-- One row per stamp of a book, made in the transaction that makes the book
+-- ready (or, for a book made before this table, when it is first sent on).
+-- Sender and recipient follow the protocol's direction rule
+-- (stampSenderRole) and never change. Sending sets consumed_at and
+-- message_id, once, in the transaction that stores the message.
+CREATE TABLE IF NOT EXISTS stamp_book_stamps (
+  bundle_id TEXT NOT NULL REFERENCES stamp_bundles(id) ON DELETE CASCADE,
+  stamp_index SMALLINT NOT NULL CHECK (stamp_index BETWEEN 0 AND 9),
+  sender_user_id TEXT NOT NULL REFERENCES users(id),
+  recipient_user_id TEXT NOT NULL REFERENCES users(id),
+  consumed_at TIMESTAMPTZ,
+  message_id TEXT UNIQUE,
+  PRIMARY KEY (bundle_id, stamp_index),
+  CHECK (sender_user_id <> recipient_user_id),
+  CHECK ((consumed_at IS NULL) = (message_id IS NULL))
+);
+
 CREATE TABLE IF NOT EXISTS stamp_helper_pairs (
   id TEXT PRIMARY KEY,
   bundle_id TEXT NOT NULL REFERENCES stamp_bundles(id) ON DELETE CASCADE,
@@ -179,7 +219,7 @@ CREATE TABLE IF NOT EXISTS stamp_messages (
   id TEXT PRIMARY KEY,
   version INTEGER NOT NULL CHECK (version IN (2, 3)),
   conversation_id TEXT NOT NULL REFERENCES conversations(id),
-  bundle_id TEXT NOT NULL UNIQUE REFERENCES stamp_bundles(id),
+  bundle_id TEXT NOT NULL REFERENCES stamp_bundles(id),
   sender_user_id TEXT NOT NULL REFERENCES users(id),
   recipient_user_id TEXT NOT NULL REFERENCES users(id),
   ciphertext TEXT NOT NULL CHECK (ciphertext ~ '^[A-Z]{1,26}$'),
@@ -215,6 +255,47 @@ $$;
 CREATE INDEX IF NOT EXISTS stamp_messages_recipient_pending_idx
   ON stamp_messages (recipient_user_id, accepted_at)
   WHERE acknowledged_at IS NULL;
+
+-- Stamp books: a bundle carries one message per stamp, so each message names
+-- its stamp. Messages from before stamp books used the only stamp, 0.
+ALTER TABLE stamp_messages
+  ADD COLUMN IF NOT EXISTS stamp_index SMALLINT NOT NULL DEFAULT 0;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conrelid = 'stamp_messages'::regclass
+      AND conname = 'stamp_messages_stamp_index_check'
+  ) THEN
+    ALTER TABLE stamp_messages
+      ADD CONSTRAINT stamp_messages_stamp_index_check
+      CHECK (stamp_index BETWEEN 0 AND 9);
+  END IF;
+END
+$$;
+
+-- Databases made before stamp books allow one message per bundle. Only
+-- touch the table (which locks it) while that old constraint is still there.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conrelid = 'stamp_messages'::regclass
+      AND conname = 'stamp_messages_bundle_id_key'
+  ) THEN
+    ALTER TABLE stamp_messages
+      DROP CONSTRAINT stamp_messages_bundle_id_key;
+  END IF;
+END
+$$;
+
+-- One message per stamp. stamp_book_stamps already allows only one; this
+-- index backs it up and serves lookups by bundle (the sweep).
+CREATE UNIQUE INDEX IF NOT EXISTS stamp_messages_bundle_stamp_idx
+  ON stamp_messages (bundle_id, stamp_index);
 
 -- One row. A sweep runs only for the request whose UPDATE moves last_run_at
 -- forward, so many relay instances never sweep at the same time.

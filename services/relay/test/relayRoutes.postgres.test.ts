@@ -176,6 +176,65 @@ describe.skipIf(!databaseUrl)("relay HTTP routes", () => {
     expect(refused.headers["retry-after"]).toBe("580");
   });
 
+  it("lists stamp books only for a signed-in member of the conversation", async () => {
+    const signUp = async () => {
+      const signing = nacl.sign.keyPair();
+      const deviceId = `dev_${randomBytes(8).toString("hex")}`;
+      const username = `books_${randomBytes(4).toString("hex")}`;
+      await app.inject({
+        method: "POST",
+        url: "/v1/users/register",
+        payload: {
+          username,
+          deviceId,
+          signingPublicKey: Buffer.from(signing.publicKey).toString("base64"),
+          x25519PublicKey: randomBytes(32).toString("base64")
+        }
+      });
+      const challenge = (
+        await app.inject({ method: "POST", url: "/v1/auth/challenge", payload: { username, deviceId } })
+      ).json<{ challengeId: string; nonce: string }>();
+      const verified = await app.inject({
+        method: "POST",
+        url: "/v1/auth/verify",
+        payload: {
+          challengeId: challenge.challengeId,
+          signature: Buffer.from(
+            nacl.sign.detached(Buffer.from(challenge.nonce, "base64"), signing.secretKey)
+          ).toString("base64")
+        }
+      });
+      return { username, token: verified.json<{ accessToken: string }>().accessToken };
+    };
+    const alice = await signUp();
+    const bob = await signUp();
+    const mallory = await signUp();
+    const created = await app.inject({
+      method: "POST",
+      url: "/v1/conversations",
+      payload: { recipientUsername: bob.username },
+      headers: { authorization: `Bearer ${alice.token}` }
+    });
+    const { conversationId } = created.json<{ conversationId: string }>();
+    await app.inject({
+      method: "POST",
+      url: `/v1/conversations/${conversationId}/accept`,
+      payload: {},
+      headers: { authorization: `Bearer ${bob.token}` }
+    });
+    const books = (token?: string) =>
+      app.inject({
+        method: "GET",
+        url: `/v2/stamp-books?conversationId=${conversationId}`,
+        headers: token ? { authorization: `Bearer ${token}` } : {}
+      });
+    expect((await books()).statusCode).toBe(401);
+    expect((await books(mallory.token)).statusCode).toBe(403);
+    const listed = await books(bob.token);
+    expect(listed.statusCode).toBe(200);
+    expect(listed.json()).toEqual({ books: [] });
+  });
+
   it("reads the client address from X-Forwarded-For only when told to", async () => {
     const proxied = await makeApp({ TRUST_PROXY: true });
     const challenge = (forwardedFor: string) =>
